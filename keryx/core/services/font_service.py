@@ -185,6 +185,11 @@ _SYMBOL_FONT_CANDIDATES = (
     os.path.join(config.ASSETS_DIR, "font", "NotoEmoji-Regular.ttf"),
     os.path.join(config.ASSETS_DIR, "NotoEmoji-Regular.ttf"),
     "/usr/share/fonts/noto/NotoEmoji-Regular.ttf",
+    # One glyph fallback for punctuation/symbols the manga font lacks
+    # (~, ♪, ★, →, 〜). Used per character only; normal text keeps the
+    # primary manga font. Keep only ONE symbol font here so the glyph shape
+    # stays consistent across renders.
+    os.path.join(config.ASSETS_DIR, "font", "KosugiMaru.ttf"),
 )
 
 _symbol_font_cache: Dict[int, list] = {}

@@ -352,7 +352,7 @@ TWEAKABLE_PARAMS = {
         "effect": "Chisa-parity default is 4. Raise only if your API tier allows it."
     },
     "batch_chunk_pages": {
-        "attr": "batch_chunk_pages", "type": "int", "default": 100,
+        "attr": "batch_chunk_pages", "type": "int", "default": 50,
         "min": 0, "max": 500,
         "desc": "Halaman per gelombang auto-chunk (0 = matikan auto-chunk).",
         "effect": (
@@ -535,7 +535,7 @@ class AppConfig:
     parallel_workers: int = 4
 
     # --- Auto-chunk & webtoon strip handling ---
-    batch_chunk_pages: int = 100
+    batch_chunk_pages: int = 50
     webtoon_split: bool = True
     webtoon_segment_height: int = 1600
 
@@ -724,7 +724,7 @@ class ConfigManager:
         try:
             c.batch_chunk_pages = max(0, min(500, int(c.batch_chunk_pages)))
         except (TypeError, ValueError):
-            c.batch_chunk_pages = 100
+            c.batch_chunk_pages = 50
         try:
             c.webtoon_segment_height = max(600, min(4000, int(c.webtoon_segment_height)))
         except (TypeError, ValueError):

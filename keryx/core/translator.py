@@ -2048,7 +2048,6 @@ def _indonesian_style_rules(style: str, src_str: str) -> tuple[str, str]:
         "- Keep -san, -kun, -chan, -sama, sensei, senpai as-is when attached to a name.\n"
         "- okaa-san -> 'Ibu' ; otou-san -> 'Ayah'.\n"
         + en_kinship +
-        "- Translate sexual terminology according to the source wording, context, tone, and level of vulgarity; do not apply fixed word-for-word substitutions.\n"
         "- 'boobs/breasts' -> 'payudara' or 'dada', depending on context, tone, and level of vulgarity.\n"
         "- 'dick/cock' -> 'penis' or 'kontol', depending on context, tone, and level of vulgarity. "
         "Use a possessive expression only when possession is actually implied by the original sentence; do not insert 'milikku' or 'milikmu' automatically.\n"
@@ -2057,7 +2056,6 @@ def _indonesian_style_rules(style: str, src_str: str) -> tuple[str, str]:
         "- 'cum' as a substance in dialogue -> 'air mani'. Use 'sperma' only in medical or clinical contexts. Never use 'semen'.\n"
         "- DO NOT translate common adult/sexual act terms such as 'blowjob', 'handjob', 'paizuri', 'titjob', 'cumshot', "
         "'creampie', 'deepthroat', 'footjob', 'rimjob', 'anal', 'threesome', etc.—keep their original spelling as written in the source. "
-        "Do not translate, paraphrase, or alter their spelling or capitalization.\n"
         "- NEVER use 'berhubungan intim', 'bersetubuh', 'berbuat intim', 'ML', or any other euphemism when the source is explicit or casual.\n"
         "Never use 'ngewe' or 'senggama'; use 'ngeseks' for casual contexts and 'ngentot' for crude or vulgar contexts.\n"
         + moan_rule +
@@ -2068,13 +2066,11 @@ def _indonesian_style_rules(style: str, src_str: str) -> tuple[str, str]:
         "- Draw the symbol from the emotion you actually rendered; the examples below are shapes, not lines to copy.\n"
         "- If the original already has ♥ or ♡, keep it and add nothing else. Never add '♥' to non-romantic lines.\n"
         "- Pick the symbol from the emotion you actually rendered, not from these examples: "
-        "'Hmph~ aku suka banget kamu, tahu... ♥', 'H-heh... jangan dilihat terus ah~', "
-        "'Mmm~ pelan-pelan aja... enak banget... 💦', 'Ah... ahh~ di sana terus...!', "
-        "'Ehehe... aku nggak bisa berhenti...', 'Nnn~ suka... aku suka itu~'.\n"
+        "'Hmph~ Ini enak sekali... ♥', 'H-heh... jangan dilihat terus ah~', "
+        "'Mmm~ pelan-pelan.. enak banget... 💦', 'Ah... ahh~ itu menusuk rahimku...!', "
+        "'Ehehe... aku nggak bisa berhenti...', 'Nnn~ suka... aku suka disitu~'.\n"
         "- Choose pronouns from the wording and context that are actually visible. Prefer aku/kamu for natural casual dialogue; use kau/aku only when the character's voice or dramatic tone supports it, and saya/Anda for genuinely formal speech. "
-        "Do not infer intimacy or a relationship that the text does not establish.\n"
-         "- Keep inner monologues heartfelt and natural, and keep phrasing compact so it fits the bubble cleanly.\n"
-        "- Keep each translation concise enough for its own bubble; prefer natural Indonesian over literal length matching.\n"
+        "- Keep phrasing compact and punchy so it fits inside speech bubbles cleanly.\n"
         "- Preserve meaningful emotion, hesitation, emphasis, and character voice; do not cut important meaning just to make a line shorter.\n"
         + skip_example
     )
@@ -3578,7 +3574,7 @@ def _plan_batch_waves(image_paths):
     never exceeds a soft RAM budget of ~1 GB so tall webtoon pages do not
     blow up memory even when the page count is still under the limit.
     """
-    chunk_pages = int(getattr(config, "BATCH_CHUNK_PAGES", 100) or 0)
+    chunk_pages = int(getattr(config, "BATCH_CHUNK_PAGES", 50) or 0)
     if chunk_pages <= 0:
         return [(0, list(image_paths))]
 
@@ -3627,7 +3623,7 @@ def _process_image_batch_impl(image_paths, yolo_model, provider,
         print(
             f"[Multi-Page Batch] Auto-chunk aktif: {total_images} halaman -> "
             f"{len(waves)} gelombang ({sizes}). Batas: "
-            f"{int(getattr(config, 'BATCH_CHUNK_PAGES', 100) or 0)} halaman / "
+            f"{int(getattr(config, 'BATCH_CHUNK_PAGES', 50) or 0)} halaman / "
             f"~{int(_BATCH_WAVE_MEMORY_MB)} MB RAM per gelombang."
         )
 
