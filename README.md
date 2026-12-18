@@ -18,8 +18,7 @@
 
 ### Deteksi & pembersihan
 - **Detektor balon default RTDetrV2** — mendeteksi balon, teks di dalam balon, teks di luar balon (`text_free`), dan teks pada kotak narasi gelap. Model dilepas dari VRAM sebelum LaMa berjalan supaya hemat memori GPU.
-- **Detektor opsional MangaLens** — segmentasi kontur balon (YOLO11n-seg PyTorch).
-- **Fallback eyecyre** — detektor kotak lama yang selalu tersedia offline.
+- **Pilihan detektor:** `RTDetrV2 (default)`, `MangaLens` (segmentasi kontur balon YOLO11n-seg PyTorch), dan `eyecyre (fallback)` yang selalu tersedia offline. Kitsumed sudah dihapus dan tidak lagi didukung.
 - **Mask balon tiga mode** (Pengaturan Lanjutan → `MASK BALON`):
   - **Hybrid (MangaLens)** — unit dari RTDetrV2, kontur balon dari MangaLens; hanya huruf yang dihapus, garis balon tetap utuh.
   - **Flood lokal** — kontur balon dari flood kertas lokal + GrabCut, ringan tanpa model segmen.
