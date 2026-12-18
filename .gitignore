@@ -1,0 +1,28 @@
+# Secrets & local configuration
+.env
+.env.*
+settings.json
+settings.baseline.json
+api_pool_state.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+cypy/venv/
+
+# Local models, caches, archives & builds
+models/
+cache/
+xcache/
+xcypy_cache/
+data/
+*.zip
+dist/
+build/
+
+# OS / editor / agent notes
+.DS_Store
+AGENTS.md
