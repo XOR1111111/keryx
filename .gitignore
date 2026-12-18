@@ -16,6 +16,7 @@ keryx/venv/
 # Local models, caches, archives & builds
 models/
 cache/
+keryx_cache/
 xcache/
 xkeryx_cache/
 data/
