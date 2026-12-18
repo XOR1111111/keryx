@@ -1823,7 +1823,6 @@ def sanitize_render_text(text, primary_font, fallback_fonts):
         if codepoint in _DROP_CODEPOINTS or 0x1F3FB <= codepoint <= 0x1F3FF:
             continue
         if char in _HEART_CHARS or char in _EMOJI_HEART_TO_ASCII:
-            # Heart: keep the glyph (rendered by the emotion fallback font).
             out.append("♥")
             continue
         if char in _FALLBACK_EMOJI_CHARS and any(
@@ -1839,15 +1838,11 @@ def sanitize_render_text(text, primary_font, fallback_fonts):
         if char in " \t\r\n" or font_has_glyph(primary_font, char):
             out.append(char)
             continue
-        # Dashes are always normalised to ASCII "-" before any fallback glyph
-        # (the fallback font's dash shape is inconsistent with the manga font).
+        # Dashes: ASCII "-" sebelum fallback glyph.
         if char in "—–―":
             out.append("-")
             continue
-        # Symbols that a fallback font can draw (♪ ★ → ~) are kept as-is so
-        # the per-character renderer picks the right font. CJK letters are NOT
-        # borrowed from the symbol fallback (KosugiMaru covers CJK, but the
-        # output should stay Latin when target is Indonesian/English).
+        # Symbol non-Latin dari font fallback (♪ ★ →), bukan huruf CJK.
         if (
             not has_non_latin(char)
             and any(font_has_glyph(f, char) for f in (fallback_fonts or ()))
@@ -1862,9 +1857,7 @@ def sanitize_render_text(text, primary_font, fallback_fonts):
             continue
         out.append(char)
     result = "".join(out)
-    # Decompose accents (é -> e) then drop combining marks and any codepoint
-    # still not in the font.  Combining marks must be removed explicitly: they
-    # have no standalone glyph, so PIL would otherwise draw a tofu box.
+    # NFKD + buang combining mark / glyph yang tidak ada di font.
     result = unicodedata.normalize("NFKD", result)
     kept = []
     for char in result:
@@ -1887,42 +1880,25 @@ def sanitize_render_text(text, primary_font, fallback_fonts):
         elif char.isascii():
             kept.append(char)
     result = "".join(kept)
-    # Manga text cleanup:
-    # - Ellipsis runs ("……", "......", "....") are capped at exactly "..."
-    #   so a bubble never gets a long dotted line.
-    # - A trailing dash/hyphen left by an em-dash or "~" at the end of a
-    #   line is dropped; otherwise it looks like an accidental hyphenation
-    #   ("RAHASIA-", "SEPERTI INI-").
+    # Pembersihan tanda baca.
     cleaned_lines = []
     for line in result.split("\n"):
         line = re.sub(r"\.{3,}", "...", line)
-        # Collapse dash runs of ASCII "-" or full-width/em dashes (——, ――).
         line = re.sub(r"[-―–—]+", "-", line)
-        # Collapse dash runs ("KEREN--", "A---B", "NGEN- NGEN--") to a single
-        # dash. A lone "-" inside a word stays.
         line = re.sub(r"(-\s*){2,}", "-", line)
-        # Same rule for tilde runs ("NGAK~~~", "A~~~B", "A〜〜B"): keep a
-        # single "〜". Also collapse spaced tilde runs ("KIRIM~ ~♪").
         line = re.sub(r"[~〜](?:\s*[~〜])+", "〜", line)
         line = re.sub(r"[~〜]{2,}", "〜", line)
-        # Drop a trailing dash/hyphen at the end of a line so wrapped text
-        # never looks like an accidental hyphenation ("RAHASIA-", "SEPERTI INI-").
         line = re.sub(r"-+[ \t]*$", "", line).rstrip()
-        # Collapse spaced ellipsis ("MAAF.. ...", ".... ..") to one "...".
         line = re.sub(r"(?:\.\s*){2,}", "...", line)
-        # Close spacing around punctuation after cleanup ("KEREN- DETAIL",
-        # "NGEN--... NGENTOT?!", "50 - 50") and drop a dash directly before "...".
         line = re.sub(r"(?<=[0-9])\s*-\s*(?=[0-9])", "-", line)
         line = re.sub(r"\s*-\s*-+", "-", line)
         line = re.sub(r"\s+(?=\.{3}|-|~)", "", line)
         line = re.sub(r"(?<=-)\s+(?=[A-Za-z0-9])", "", line)
         line = re.sub(r"(?<=[-~〜])\s+(?=[0-9])", "", line)
-        line = re.sub(r"[~〜]{2,}", "〜", line)
         line = re.sub(r"(?<=[.!?])\s*\.{3}", "...", line)
         line = re.sub(r">\s*\.{3}", "...", line)
         line = re.sub(r"-(?=\.{3})", "", line)
         line = re.sub(r"-{2,}", "-", line)
-        # Collapse repeated spaces/tabs inside a line.
         line = re.sub(r"[ \t]{2,}", " ", line).strip()
         cleaned_lines.append(line)
     return "\n".join(cleaned_lines)
