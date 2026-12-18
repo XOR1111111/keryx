@@ -4,7 +4,7 @@ set -euo pipefail
 [ -n "${XTRACE:-}" ] && set -x
 
 echo -e "========================================"
-echo -e "  Setting up CYPY..."
+echo -e "  Setting up KERYX..."
 echo -e "========================================\n"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

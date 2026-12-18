@@ -12,7 +12,7 @@
 
 **Keryx** adalah aplikasi penerjemah manga otomatis. Aplikasi mendeteksi balon percakapan dan teks, menerjemahkan lewat API LLM vision, membersihkan teks asli dengan AI Inpaint, lalu memaskan tipografi terjemahan ke dalam panel komik.
 
-> Nama paket internal dan perintah terminal tetap `cypy` agar kompatibel dengan pengaturan, cache, dan instalasi yang sudah ada.
+> Nama paket dan perintah terminal sekarang `keryx`.
 
 ## Fitur
 
@@ -79,10 +79,10 @@ Jika belum ada `.env`, buat manual atau salin dari `.env.example`, lalu isi API 
 
 ```bash
 # Mode GUI (default)
-cypy
+keryx
 
 # Mode CLI interaktif
-cypy --cli
+keryx --cli
 ```
 
 Di GUI:
@@ -112,7 +112,7 @@ Saat berada di mode `--cli`, ketik perintah berikut di prompt:
 ## Struktur Proyek
 
 ```text
-cypy/
+keryx/
 ├── app.py                  # Entry point GUI/CLI
 ├── core/                   # Deteksi, terjemahan, inpaint, cache, provider
 ├── gui/                    # Antarmuka CustomTkinter (tema Gruvbox)
