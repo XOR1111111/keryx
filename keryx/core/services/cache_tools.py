@@ -50,8 +50,20 @@ def clear_all():
     """Delete every cache file. Returns ``(removed_files, bytes_freed)``."""
     files = 0
     size = 0
+    detect_dir = os.path.abspath(detect_cache.cache_dir())
     for directory in cache_dirs():
         if not os.path.isdir(directory):
+            continue
+        if os.path.abspath(directory) == detect_dir:
+            for name in os.listdir(directory):
+                path = os.path.join(directory, name)
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    size += os.path.getsize(path)
+                except OSError:
+                    continue
+            files += detect_cache.clear()
             continue
         for name in os.listdir(directory):
             path = os.path.join(directory, name)

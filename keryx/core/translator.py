@@ -705,6 +705,40 @@ def _release_detector(detector):
     print("  [Detect] detektor dilepas (VRAM dikembalikan).")
 
 
+def _reset_inpaint_cache_stats():
+    try:
+        from keryx.core.services.inpaint_service import reset_inpaint_cache_stats
+
+        reset_inpaint_cache_stats()
+    except Exception:
+        pass
+
+
+def _print_inpaint_cache_summary():
+    try:
+        from keryx.core.services.inpaint_service import get_inpaint_cache_stats
+
+        stats = get_inpaint_cache_stats()
+    except Exception:
+        return
+    hits = int(stats.get("hits", 0) or 0)
+    misses = int(stats.get("misses", 0) or 0)
+    if not hits and not misses:
+        return
+    if hits and not misses:
+        print(
+            f"  [Inpaint] {hits} halaman dari cache "
+            "(model tidak dimuat)."
+        )
+        return
+    parts = []
+    if hits:
+        parts.append(f"{hits} halaman dari cache")
+    if misses:
+        parts.append(f"{misses} halaman di-inpaint")
+    print(f"  [Inpaint] {', '.join(parts)}.")
+
+
 def _cleanup_processing_models(detector):
     unload = getattr(detector, "unload", None)
     if callable(unload):
@@ -715,7 +749,8 @@ def _cleanup_processing_models(detector):
     try:
         from keryx.core.services.inpaint_service import unload_inpaint_models
 
-        unload_inpaint_models()
+        if unload_inpaint_models():
+            print("  [Inpaint] model dilepas (VRAM dikembalikan).")
     except Exception as exc:
         print(f"  [Inpaint] gagal melepas model: {exc}")
 
@@ -2947,6 +2982,10 @@ def process_single_image(image_path, yolo_model, provider, target_language="Indo
             render_only=render_only,
         )
     finally:
+        try:
+            detect_cache.prune()
+        except Exception:
+            pass
         _cleanup_processing_models(yolo_model)
 
 
@@ -3363,6 +3402,7 @@ def _process_single_image_core(image_path, yolo_model, provider,
 
     # Detection is finished for this page: hand the GPU over to LaMa.
     _release_detector(yolo_model)
+    _reset_inpaint_cache_stats()
 
     _composite_translations(
         main_image_pil, main_draw, render_coordinate_map, render_translations,
@@ -3370,6 +3410,7 @@ def _process_single_image_core(image_path, yolo_model, provider,
         box_modes=mode_map, text_hints=hint_map, box_kinds=kind_map,
         unit_hint_overrides=unit_hint_overrides,
     )
+    _print_inpaint_cache_summary()
 
     output_path = _make_output_path(image_path, target_language)
     _save_output_page(main_image_pil, output_path, source_path=image_path)
@@ -3548,8 +3589,116 @@ def _build_page_entry(img_path, p_idx, yolo_model, sfx_name=None):
     return page_entry, global_crops
 
 
-def process_image_batch(image_paths, yolo_model, provider, target_language="Indonesian",
-                        source_language="English", sfx_names=None, render_only=False):
+def _batch_report_path(input_path, target_language):
+    if os.path.isdir(input_path):
+        base_dir = input_path
+    else:
+        base_dir = os.path.dirname(os.path.abspath(input_path))
+    return os.path.join(
+        base_dir, _get_lang_code(target_language).upper(),
+        "keryx_failed_pages.txt",
+    )
+
+
+def _write_batch_page_report(input_path, target_language, outcomes):
+    """Write failed/skipped page details beside the translated output."""
+    try:
+        report_path = _batch_report_path(input_path, target_language)
+        os.makedirs(os.path.dirname(report_path), exist_ok=True)
+        failed = [o for o in outcomes if o.get("status") == "failed"]
+        skipped = [o for o in outcomes if o.get("status") == "skipped"]
+        total = len(outcomes)
+        success = sum(1 for o in outcomes if o.get("status") == "success")
+        lines = [
+            "Keryx - laporan halaman batch",
+            f"Sumber: {input_path}",
+            f"Total: {total} | Berhasil: {success} | "
+            f"Gagal: {len(failed)} | Dilewati: {len(skipped)}",
+            "",
+        ]
+        if failed:
+            lines.append(f"== GAGAL ({len(failed)}) ==")
+            for item in failed:
+                name = os.path.basename(str(item.get("path") or ""))
+                lines.append(
+                    f"#{item.get('page_no', '?')} {name}: "
+                    f"{item.get('reason') or 'gagal'}"
+                )
+            lines.append("")
+        if skipped:
+            lines.append(f"== DILEWATI ({len(skipped)}) ==")
+            for item in skipped:
+                name = os.path.basename(str(item.get("path") or ""))
+                lines.append(
+                    f"#{item.get('page_no', '?')} {name}: "
+                    f"{item.get('reason') or 'dilewati'}"
+                )
+            lines.append("")
+        with open(report_path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines))
+        print(f"  [i] Laporan halaman: {report_path}")
+    except Exception as exc:
+        print(f"  [i] Gagal menulis laporan halaman: {exc}")
+
+
+def _print_batch_outcome_summary(label, input_path, target_language, outcomes):
+    outcomes = list(outcomes or [])
+    total = len(outcomes)
+    success = sum(1 for o in outcomes if o.get("status") == "success")
+    failed = [o for o in outcomes if o.get("status") == "failed"]
+    skipped = [o for o in outcomes if o.get("status") == "skipped"]
+    print(
+        f"\n[{label}] Completed! Success: {success}, Failed: {len(failed)}, "
+        f"Skipped: {len(skipped)}, Total: {total}"
+    )
+
+    def _reason_counts(items):
+        counts = {}
+        for item in items:
+            reason = item.get("reason") or "tanpa keterangan"
+            counts[reason] = counts.get(reason, 0) + 1
+        return sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+
+    def _print_entries(items, tag, noun):
+        for item in items[:20]:
+            name = os.path.basename(str(item.get("path") or ""))
+            print(
+                f"      {tag} Halaman {item.get('page_no', '?')} {name}: "
+                f"{item.get('reason') or noun}"
+            )
+        if len(items) > 20:
+            print(
+                f"      [i] ... dan {len(items) - 20} halaman {noun} lainnya "
+                "(lihat laporan)."
+            )
+
+    if failed:
+        detail = ", ".join(
+            f"{count}x {reason}" for reason, count in _reason_counts(failed)
+        )
+        print(f"  [!] Gagal ({len(failed)}): {detail}")
+        _print_entries(failed, "[!]", "gagal")
+    if skipped:
+        detail = ", ".join(
+            f"{count}x {reason}" for reason, count in _reason_counts(skipped)
+        )
+        print(f"  [i] Dilewati ({len(skipped)}): {detail}")
+        _print_entries(skipped, "[i]", "dilewati")
+    if failed or skipped:
+        _write_batch_page_report(input_path, target_language, outcomes)
+    else:
+        try:
+            report_path = _batch_report_path(input_path, target_language)
+            if os.path.isfile(report_path):
+                os.remove(report_path)
+        except Exception:
+            pass
+
+
+def _process_image_batch_with_outcomes(image_paths, yolo_model, provider,
+                                       target_language="Indonesian",
+                                       source_language="English", sfx_names=None,
+                                       render_only=False):
     try:
         return _process_image_batch_impl(
             image_paths, yolo_model, provider, target_language, source_language,
@@ -3557,6 +3706,15 @@ def process_image_batch(image_paths, yolo_model, provider, target_language="Indo
         )
     finally:
         _cleanup_processing_models(yolo_model)
+
+
+def process_image_batch(image_paths, yolo_model, provider, target_language="Indonesian",
+                        source_language="English", sfx_names=None, render_only=False):
+    results, _outcomes = _process_image_batch_with_outcomes(
+        image_paths, yolo_model, provider, target_language, source_language,
+        sfx_names=sfx_names, render_only=render_only,
+    )
+    return results
 
 
 def _estimate_page_memory_mb(path):
@@ -3611,7 +3769,7 @@ def _process_image_batch_impl(image_paths, yolo_model, provider,
     render -> write, then release the wave's pages) so 500 pages fit in RAM.
     """
     if not image_paths:
-        return []
+        return [], []
 
     total_images = len(image_paths)
     t_start = time.time()
@@ -3628,8 +3786,11 @@ def _process_image_batch_impl(image_paths, yolo_model, provider,
         )
 
     final_output_paths = [None] * total_images
+    outcomes = [None] * total_images
+    global_stop_reason = ""
     for wave_no, (start_idx, wave_paths) in enumerate(waves, start=1):
         if config.CANCEL_TRANSLATION:
+            global_stop_reason = "cancelled"
             break
         if len(waves) > 1:
             print(
@@ -3637,17 +3798,25 @@ def _process_image_batch_impl(image_paths, yolo_model, provider,
                 f"{start_idx + 1}-{start_idx + len(wave_paths)} "
                 f"({len(wave_paths)} halaman)..."
             )
-        wave_results, stop_batch = _process_image_batch_chunk(
-            wave_paths, yolo_model, provider,
-            target_language=target_language,
-            source_language=source_language,
-            sfx_names=sfx_names,
-            page_offset=start_idx,
-            total_images=total_images,
-            render_only=render_only,
+        wave_results, stop_batch, wave_outcomes, stop_reason = (
+            _process_image_batch_chunk(
+                wave_paths, yolo_model, provider,
+                target_language=target_language,
+                source_language=source_language,
+                sfx_names=sfx_names,
+                page_offset=start_idx,
+                total_images=total_images,
+                render_only=render_only,
+            )
         )
         final_output_paths[start_idx:start_idx + len(wave_paths)] = wave_results
+        outcomes[start_idx:start_idx + len(wave_paths)] = wave_outcomes
+        try:
+            detect_cache.prune()
+        except Exception:
+            pass
         if stop_batch:
+            global_stop_reason = stop_reason or "cancelled"
             break
         if len(waves) > 1:
             try:
@@ -3656,6 +3825,22 @@ def _process_image_batch_impl(image_paths, yolo_model, provider,
             except Exception:
                 pass
 
+    for idx, outcome in enumerate(outcomes):
+        if outcome is not None:
+            continue
+        if global_stop_reason == "quota":
+            reason = "kuota API habis"
+        elif global_stop_reason == "cancelled":
+            reason = "dibatalkan"
+        else:
+            reason = "tidak diproses"
+        outcomes[idx] = {
+            "status": "skipped",
+            "reason": reason,
+            "path": image_paths[idx],
+            "page_no": idx + 1,
+        }
+
     done = sum(1 for path in final_output_paths if path)
     elapsed = time.time() - t_start
     print(
@@ -3663,7 +3848,7 @@ def _process_image_batch_impl(image_paths, yolo_model, provider,
         f"{api_pool_state.format_duration(elapsed)} "
         f"({api_pool_state.format_duration(elapsed / max(1, total_images))}/page)."
     )
-    return final_output_paths
+    return final_output_paths, outcomes
 
 
 def _process_image_batch_chunk(image_paths, yolo_model, provider,
@@ -3672,16 +3857,17 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                                render_only=False):
     """Run detect -> translate -> render for one wave of pages.
 
-    Returns ``(results, stop_batch)`` where ``results`` is aligned with
-    ``image_paths`` and ``stop_batch`` is True when cancel/quota means no
-    further waves should start.
+    Returns ``(results, stop_batch, outcomes, stop_reason)`` where ``results``
+    is aligned with ``image_paths`` and each outcome records whether that page
+    succeeded, failed, or was skipped (with a reason).
     """
     if not image_paths:
-        return [], False
+        return [], False, [], ""
     if total_images is None:
         total_images = page_offset + len(image_paths)
     chunk_size = len(image_paths)
     final_output_paths = [None] * chunk_size
+    outcomes = [None] * chunk_size
 
     page_data = []
     untranslated_crops = []
@@ -3691,6 +3877,25 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
 
     webtoon_groups = {}
     temp_root = None
+
+    def _mark_outcome(local_idx, status, reason=""):
+        if local_idx is None:
+            return
+        idx = int(local_idx)
+        if 0 <= idx < chunk_size:
+            outcomes[idx] = {
+                "status": status,
+                "reason": str(reason or ""),
+                "path": image_paths[idx],
+                "page_no": page_offset + idx + 1,
+            }
+
+    def _mark_group_failure(group_local_idx, status, reason=""):
+        group = webtoon_groups.get(group_local_idx)
+        if group is not None:
+            group["failed"] = True
+            group["skip_ok"] = False
+        _mark_outcome(group_local_idx, status, reason)
 
     def _ensure_temp_root():
         nonlocal temp_root
@@ -3870,8 +4075,10 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                                     f"  [!] Halaman {display_no} segmen "
                                     f"{seg_idx} dilewati: {exc}"
                                 )
-                                group['failed'] = True
-                                group['skip_ok'] = False
+                                _mark_group_failure(
+                                    local_idx, "failed",
+                                    f"deteksi segmen {seg_idx} gagal: {exc}",
+                                )
                                 continue
 
                             print(
@@ -3898,8 +4105,14 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                             page_data.append(page_entry)
 
                         if not group['segments']:
-                            group['failed'] = True
-                            group['skip_ok'] = False
+                            if outcomes[local_idx] is None:
+                                _mark_group_failure(
+                                    local_idx, "failed",
+                                    "semua segmen webtoon gagal dideteksi",
+                                )
+                            else:
+                                group['failed'] = True
+                                group['skip_ok'] = False
                         if group['skip_ok'] and not group['failed']:
                             print(
                                 f"  [Detect {display_no}/{total_images}] "
@@ -3916,6 +4129,10 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                 )
             except Exception as exc:
                 print(f"  [!] Page {display_no} skipped due to error: {exc}")
+                _mark_outcome(
+                    local_idx, "failed",
+                    str(exc) or "gagal membaca/mendeteksi halaman",
+                )
                 page_data.append({
                     'path': img_path,
                     'already_done': False,
@@ -4084,6 +4301,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
         # Every page has been detected (or served from the detection cache); the
         # render loop below only runs LaMa.  Release the detector first.
         _release_detector(yolo_model)
+        _reset_inpaint_cache_stats()
 
         for p_idx, page in enumerate(page_data):
             if page.get('failed'):
@@ -4131,9 +4349,18 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                         f"  [!] Render page {display_no} ditunda: belum ada "
                         "terjemahan (kuota habis / dibatalkan); output tidak ditulis."
                     )
+                if render_only:
+                    skip_reason = "belum ada terjemahan di cache (render-only)"
+                elif quota_stop_event.is_set():
+                    skip_reason = "kuota API habis"
+                elif cancelled or config.CANCEL_TRANSLATION:
+                    skip_reason = "dibatalkan"
+                else:
+                    skip_reason = "terjemahan tidak tersedia"
                 if group is not None:
-                    group['failed'] = True
-                    group['skip_ok'] = False
+                    _mark_group_failure(group_idx, "skipped", skip_reason)
+                else:
+                    _mark_outcome(source_local_idx, "skipped", skip_reason)
                 continue
 
             label = page.get('display_label') or os.path.basename(page['path'])
@@ -4173,8 +4400,15 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
             except Exception as exc:
                 print(f"  [!] Render page {display_no} failed: {exc}")
                 if group is not None:
-                    group['failed'] = True
-                    group['skip_ok'] = False
+                    _mark_group_failure(
+                        group_idx, "failed", f"render gagal: {exc}"
+                    )
+                else:
+                    _mark_outcome(
+                        source_local_idx, "failed", f"render gagal: {exc}"
+                    )
+
+        _print_inpaint_cache_summary()
 
         # Stitch webtoon segments back into one full-height page.
         for local_idx, group in webtoon_groups.items():
@@ -4182,6 +4416,10 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                 final_output_paths[local_idx] = group['output_path']
                 continue
             if group.get('failed'):
+                if outcomes[local_idx] is None:
+                    _mark_outcome(
+                        local_idx, "failed", "render segmen webtoon gagal"
+                    )
                 continue
             seg_paths = []
             ok = True
@@ -4195,12 +4433,18 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
             display_no = page_offset + local_idx + 1
             if not ok:
                 print(f"  [!] Render page {display_no} failed: webtoon segments incomplete.")
+                _mark_outcome(
+                    local_idx, "failed", "segmen webtoon tidak lengkap"
+                )
                 continue
             merged = _merge_webtoon_segment_images(
                 seg_paths, group['size'][0], group['size'][1]
             )
             if merged is None:
                 print(f"  [!] Render page {display_no} failed: segments could not be merged.")
+                _mark_outcome(
+                    local_idx, "failed", "segmen webtoon tidak bisa digabung"
+                )
                 continue
             try:
                 output_path = group['output_path']
@@ -4215,6 +4459,9 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                     f"  [!] Gagal menyimpan halaman webtoon "
                     f"{os.path.basename(group['source_path'])}: {exc}"
                 )
+                _mark_outcome(
+                    local_idx, "failed", f"gagal menyimpan webtoon: {exc}"
+                )
             finally:
                 try:
                     merged.close()
@@ -4224,10 +4471,38 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
         if temp_root:
             shutil.rmtree(temp_root, ignore_errors=True)
 
-    stop_batch = bool(
-        quota_stop_event.is_set() or cancelled or config.CANCEL_TRANSLATION
-    )
-    return final_output_paths, stop_batch
+    if quota_stop_event.is_set():
+        stop_reason = "quota"
+    elif cancelled or config.CANCEL_TRANSLATION:
+        stop_reason = "cancelled"
+    else:
+        stop_reason = ""
+    stop_batch = bool(stop_reason)
+
+    for idx, out_path in enumerate(final_output_paths):
+        if out_path and os.path.exists(out_path):
+            outcomes[idx] = {
+                "status": "success",
+                "reason": "",
+                "path": image_paths[idx],
+                "page_no": page_offset + idx + 1,
+            }
+        elif outcomes[idx] is None:
+            if stop_reason == "quota":
+                reason = "kuota API habis"
+            elif stop_reason == "cancelled":
+                reason = "dibatalkan"
+            elif out_path:
+                reason = "file output tidak ditemukan"
+            else:
+                reason = "tidak diproses"
+            outcomes[idx] = {
+                "status": "failed" if out_path else "skipped",
+                "reason": reason,
+                "path": image_paths[idx],
+                "page_no": page_offset + idx + 1,
+            }
+    return final_output_paths, stop_batch, outcomes, stop_reason
 
 
 def _resolve_export_fmt(archive_path):
@@ -4285,13 +4560,13 @@ def process_folder(folder_path, yolo_model, provider, target_language="Indonesia
     print(f"\n[Batch] Found {total} images in folder (Sorted numerically).")
     image_paths = [os.path.join(folder_path, f) for f in files]
 
-    results = process_image_batch(
+    results, outcomes = _process_image_batch_with_outcomes(
         image_paths, yolo_model, provider=provider, target_language=target_language,
         source_language=source_language, render_only=render_only,
     )
-    success = sum(1 for r in results if r)
-    failed = total - success
-    print(f"\n[Batch] Completed! Success: {success}, Failed: {failed}, Total: {total}")
+    _print_batch_outcome_summary(
+        "Batch", folder_path, target_language, outcomes
+    )
 
 
 _ARCHIVE_EXTS = ('.zip', '.cbz', '.rar', '.cbr')
@@ -4579,7 +4854,7 @@ def process_pdf(pdf_path, yolo_model, provider, target_language="Indonesian",
             path: _scoped_image_name(pdf_path, temp_dir, path)
             for path in page_paths
         }
-        results = process_image_batch(
+        results, outcomes = _process_image_batch_with_outcomes(
             page_paths, yolo_model, provider=provider, target_language=target_language,
             source_language=source_language, sfx_names=sfx_names,
             render_only=render_only,
@@ -4617,8 +4892,9 @@ def process_pdf(pdf_path, yolo_model, provider, target_language="Indonesian",
                 except Exception as e:
                     print(f"[!] Failed to copy output: {e}")
 
-        success = len(valid_paths)
-        print(f"\n[PDF] Completed! Success: {success}, Failed: {total_pages - success}, Total: {total_pages}")
+        _print_batch_outcome_summary(
+            "PDF", pdf_path, target_language, outcomes
+        )
 
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -4686,7 +4962,7 @@ def process_archive(archive_path, yolo_model, provider, target_language="Indones
         path: _scoped_image_name(archive_path, temp_dir, path)
         for path in image_paths
     }
-    results = process_image_batch(
+    results, outcomes = _process_image_batch_with_outcomes(
         image_paths, yolo_model, provider=provider, target_language=target_language,
         source_language=source_language, sfx_names=sfx_names,
         render_only=render_only,
@@ -4724,6 +5000,7 @@ def process_archive(archive_path, yolo_model, provider, target_language="Indones
             except Exception as e:
                 print(f"[!] Failed to copy output: {e}")
 
-    success = len(valid_paths)
-    print(f"\n[Archive] Completed! Success: {success}, Failed: {total - success}, Total: {total}")
+    _print_batch_outcome_summary(
+        "Archive", archive_path, target_language, outcomes
+    )
     shutil.rmtree(temp_dir, ignore_errors=True)

@@ -20,13 +20,14 @@ dependencies = [
     "kivy",
     "customtkinter",
     "tkinterdnd2",
-    "onnxruntime",
-    "ultralytics"
+    "onnxruntime==1.31.1",
+    "ultralytics==8.4.245",
+    "transformers==5.23.0"
 ]
 
 [project.optional-dependencies]
 # Optional PyTorch backend for the lama_manga_torch inpaint model.
-torch-inpaint = ["torch", "safetensors"]
+torch-inpaint = ["torch==2.14.0", "safetensors==0.8.0"]
 
 [project.scripts]
 keryx = "keryx.app:main"

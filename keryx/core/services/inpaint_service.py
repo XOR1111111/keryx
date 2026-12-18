@@ -321,13 +321,13 @@ class LamaInpainter:
             )
         except Exception as exc:
             reason = str(exc).strip().splitlines()[0][:180]
-            print(f"[LaMa] CUDA tidak bisa dipakai ({reason}); fallback ke CPU.")
+            print(f"  [Inpaint] CUDA tidak bisa dipakai ({reason}); fallback ke CPU.")
             self._provider_note = f"fallback CPU: {reason}"
             return self._cpu_session(ort, path)
 
         reason = self._probe_cuda(session)
         if reason:
-            print(f"[LaMa] CUDA probe gagal ({reason}); fallback ke CPU.")
+            print(f"  [Inpaint] CUDA probe gagal ({reason}); fallback ke CPU.")
             self._provider_note = f"fallback CPU: {reason}"
             return self._cpu_session(ort, path)
         return session
@@ -344,7 +344,7 @@ class LamaInpainter:
         try:
             import onnxruntime as ort
         except ImportError:
-            print("[LaMa] onnxruntime is not installed; run: pip install onnxruntime")
+            print("  [!] onnxruntime tidak terpasang; jalankan: pip install onnxruntime")
             return False
 
         requested = _requested_device()
@@ -370,15 +370,22 @@ class LamaInpainter:
             device = "cpu"
             note = "CPU (CUDAExecutionProvider tidak tersedia)"
 
+        print(
+            f"  [Inpaint] memuat {inpaint_spec(self.model_id).label} "
+            f"({device.upper()})..."
+        )
         try:
             session = self._open_session(ort, path, device)
         except Exception as exc:
-            print(f"[LaMa] Gagal memuat model: {str(exc).strip().splitlines()[0][:180]}")
+            print(
+                f"  [!] Gagal memuat model: "
+                f"{str(exc).strip().splitlines()[0][:180]}"
+            )
             return False
 
         inputs = session.get_inputs()
         if len(inputs) < 2:
-            print("[LaMa] Unexpected model inputs; expected (image, mask).")
+            print("  [!] Input model tidak sesuai; butuh (image, mask).")
             return False
 
         active = session.get_providers()
@@ -394,7 +401,10 @@ class LamaInpainter:
             device_kind = ort.get_device()
         except Exception:
             device_kind = "?"
-        print(f"[LaMa] Provider: {self._provider_name} ({device_kind}) — {note}")
+        print(
+            f"  [Inpaint] model siap: {self._provider_name} "
+            f"({device_kind}) — {note}"
+        )
 
         self._input_names = [inputs[0].name, inputs[1].name]
         self._session = session
@@ -617,7 +627,7 @@ class TorchLamaInpainter:
             from safetensors.torch import load_file
         except ImportError:
             print(
-                "[LaMa-torch] PyTorch/safetensors belum terpasang; "
+                "  [!] PyTorch/safetensors belum terpasang; "
                 "jalankan: pip install torch safetensors"
             )
             return False
@@ -625,10 +635,14 @@ class TorchLamaInpainter:
         try:
             from keryx.core.services.lama_ffc import FFCResNetGenerator
         except Exception as exc:
-            print(f"[LaMa-torch] Gagal impor arsitektur: {exc}")
+            print(f"  [!] Gagal impor arsitektur LaMa: {exc}")
             return False
 
         device, note = self._pick_device(torch)
+        print(
+            f"  [Inpaint] memuat {inpaint_spec(self.model_id).label} "
+            f"({device})..."
+        )
         try:
             model = FFCResNetGenerator(
                 input_nc=4,
@@ -648,7 +662,7 @@ class TorchLamaInpainter:
             model.to(device)
         except Exception as exc:
             print(
-                f"[LaMa-torch] Gagal memuat model: "
+                f"  [!] Gagal memuat model: "
                 f"{str(exc).strip().splitlines()[0][:180]}"
             )
             return False
@@ -664,7 +678,7 @@ class TorchLamaInpainter:
         self._device = device
         self._provider_name = f"torch-{device}"
         self._provider_note = note
-        print(f"[LaMa-torch] Provider: {self._provider_name} — {note}")
+        print(f"  [Inpaint] model siap: {self._provider_name} — {note}")
         return True
 
     def inpaint(self, image_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -686,7 +700,7 @@ class TorchLamaInpainter:
                 except Exception as exc:
                     if self._device != "cuda" or not self._is_oom(exc):
                         raise
-                    print(f"[LaMa-torch] CUDA OOM pada box {box}; fallback ke CPU.")
+                    print(f"  [Inpaint] CUDA OOM pada box {box}; fallback ke CPU.")
                     try:
                         self._torch.cuda.empty_cache()
                     except Exception:
@@ -849,12 +863,13 @@ class FixedInpaintModel:
         try:
             import onnxruntime as ort
         except ImportError:
-            print("[Inpaint] onnxruntime is not installed; run: pip install onnxruntime")
+            print("  [!] onnxruntime tidak terpasang; jalankan: pip install onnxruntime")
             return False
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         opts.intra_op_num_threads = _cpu_threads()
+        print(f"  [Inpaint] memuat {self.spec.label} (CPU)...")
         try:
             self._session = ort.InferenceSession(
                 self.model_path, sess_options=opts, providers=["CPUExecutionProvider"]
@@ -862,9 +877,10 @@ class FixedInpaintModel:
             self._inputs = self._session.get_inputs()
             self._provider_name = "CPUExecutionProvider"
         except Exception as exc:
-            print(f"[Inpaint] Gagal memuat {self.model_id}: {str(exc).strip()[:180]}")
+            print(f"  [!] Gagal memuat {self.model_id}: {str(exc).strip()[:180]}")
             self._session = None
             return False
+        print(f"  [Inpaint] model siap: {self._provider_name} — {self.spec.label}")
         return True
 
     def inpaint(self, image_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -1892,7 +1908,7 @@ def _save_mask_debug(
         if cleaned_bgr is not None:
             cv2.imwrite(os.path.join(out_dir, f"{stem}_cleaned.png"), cleaned_bgr)
     except Exception as exc:
-        print(f"[Inpaint] Debug mask write failed: {exc}")
+        print(f"  [Inpaint] Debug mask write failed: {exc}")
 
 
 def _inpainter_for(spec):
@@ -1904,10 +1920,11 @@ def _inpainter_for(spec):
     return FixedInpaintModel.instance(spec.model_id)
 
 
-def unload_inpaint_models() -> None:
+def unload_inpaint_models() -> bool:
     """Release cached inpaint model sessions and CUDA weights after a batch."""
     import gc
 
+    released = False
     for model_class in (LamaInpainter, TorchLamaInpainter, FixedInpaintModel):
         with model_class._instance_lock:
             instances = list(model_class._instances.values())
@@ -1916,6 +1933,7 @@ def unload_inpaint_models() -> None:
                 if isinstance(instance, TorchLamaInpainter):
                     model = instance._model
                     if model is not None:
+                        released = True
                         try:
                             model.to("cpu")
                         except Exception:
@@ -1931,15 +1949,20 @@ def unload_inpaint_models() -> None:
                         except Exception:
                             pass
                 elif isinstance(instance, LamaInpainter):
+                    if instance._session is not None:
+                        released = True
                     instance._session = None
                     instance._input_names = []
                     instance._provider_name = "unloaded"
                     instance._provider_note = ""
                 else:
+                    if instance._session is not None:
+                        released = True
                     instance._session = None
                     instance._inputs = []
                     instance._provider_name = "unloaded"
     gc.collect()
+    return released
 
 
 def _onnx_fallback(spec):
@@ -2081,6 +2104,26 @@ def _flatten_paper_bubbles(
     return np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
 
+# Cache status counters for compact per-wave logging.
+_inpaint_stats_lock = threading.Lock()
+_inpaint_stats = {"hits": 0, "misses": 0, "saved": 0}
+
+
+def reset_inpaint_cache_stats() -> None:
+    with _inpaint_stats_lock:
+        _inpaint_stats.update(hits=0, misses=0, saved=0)
+
+
+def get_inpaint_cache_stats() -> dict:
+    with _inpaint_stats_lock:
+        return dict(_inpaint_stats)
+
+
+def _bump_inpaint_stat(name: str) -> None:
+    with _inpaint_stats_lock:
+        _inpaint_stats[name] = _inpaint_stats.get(name, 0) + 1
+
+
 def clean_page(
     image_pil: Image.Image,
     boxes: Sequence[Tuple[int, int, int, int]],
@@ -2114,7 +2157,7 @@ def clean_page(
         fallback = _onnx_fallback(spec)
         if fallback is not None:
             print(
-                f"[Inpaint] {spec.label} tidak tersedia; "
+                f"  [Inpaint] {spec.label} tidak tersedia; "
                 f"fallback ke {fallback[0].label}."
             )
             spec, inpainter = fallback
@@ -2137,7 +2180,9 @@ def clean_page(
             candidate = cache_base + ext
             if os.path.isfile(candidate):
                 try:
-                    return Image.open(candidate).convert("RGB")
+                    cached = Image.open(candidate).convert("RGB")
+                    _bump_inpaint_stat("hits")
+                    return cached
                 except Exception:
                     pass
 
@@ -2155,6 +2200,8 @@ def clean_page(
             _save_mask_debug(image_bgr, debug_masks, key=key)
         return None
 
+    _bump_inpaint_stat("misses")
+
     # Loading can fail even when the file exists (torch/safetensors missing,
     # incompatible weights, etc.).  In that case use ONNX once, and do not
     # write its result under the torch cache key.
@@ -2162,7 +2209,7 @@ def clean_page(
         fallback = _onnx_fallback(spec)
         if fallback is not None and fallback[1].ensure_loaded():
             print(
-                f"[Inpaint] {spec.label} gagal dimuat; "
+                f"  [Inpaint] {spec.label} gagal dimuat; "
                 f"fallback ke {fallback[0].label}."
             )
             spec, inpainter = fallback
@@ -2177,7 +2224,7 @@ def clean_page(
         if fallback is None:
             raise
         print(
-            f"[Inpaint] {spec.label} gagal ({exc}); "
+            f"  [Inpaint] {spec.label} gagal ({exc}); "
             f"fallback ke {fallback[0].label}."
         )
         if not fallback[1].ensure_loaded():
@@ -2191,7 +2238,7 @@ def clean_page(
             image_bgr, cleaned_bgr, mask, boxes, masks=masks, box_modes=box_modes
         )
     except Exception as exc:
-        print(f"[Inpaint] paper flatten dilewati ({exc}).")
+        print(f"  [Inpaint] paper flatten dilewati ({exc}).")
 
     cleaned_rgb = cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB)
     cleaned = Image.fromarray(cleaned_rgb)
@@ -2205,6 +2252,7 @@ def clean_page(
             os.makedirs(os.path.dirname(cache_base), exist_ok=True)
             _save_cache_image(cleaned, cache_base)
             _prune_cache(os.path.dirname(cache_base))
+            _bump_inpaint_stat("saved")
         except Exception:
             pass
     return cleaned

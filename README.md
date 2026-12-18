@@ -54,7 +54,7 @@
 - **Bersihkan cache** (`Pengaturan Lanjutan → CACHE`) — menghapus cache deteksi, terjemahan, inpaint, dan gambar debug tanpa menyentuh halaman sumber atau hasil terjemahan. Galeri Panel Filter punya tombol terpisah untuk menghapus crop debug.
 - **Format cache:**
   - `cache/translate/<signature>-<bahasa>.json`
-  - `cache/detect/<signature>-<model>-<revisi>.json` + mask `.npz`
+  - `cache/detect/detect.sqlite3` (SQLite: 1 halaman = 1 baris + mask BLOB terkompresi)
   - `cache/inpaint/<hash>.webp`
   - `keryx_cache/debug_filter_sfx/` dan `keryx_cache/sfx_exclude/` untuk Panel Filter
 
