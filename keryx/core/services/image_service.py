@@ -1060,7 +1060,18 @@ def pad_crop_dari_teks(units, pad_x_ratio, pad_y_ratio, min_pad=4, cap_ratio=0.0
 
 
 def buat_crop_lega_tapi_tidak_nyamber(box, semua_box, lebar_img, tinggi_img, pad_x, pad_y):
-    x1, y1, x2, y2 = box
+    """Perluas crop dengan padding, tetapi jangan menyerobot box tetangga.
+
+    Padding boleh memakai ruang kosong di sekitar box.  Kalau ruang itu ternyata
+    berisi box lain, sisi crop yang menghadap tetangga ditarik kembali sampai
+    berhenti ``_EDGE_MARGIN`` px sebelum tetangga, dan tidak pernah lebih sempit
+    dari box itu sendiri.
+
+    Pemeriksaan dilakukan pada **crop yang sudah dipadding**, bukan pada box
+    mentah: dua balon yang terpisah 10-15 px sering tidak beririsan sama sekali,
+    tetapi padding 20 px tetap akan menyentuh teks balon sebelah.
+    """
+    x1, y1, x2, y2 = [int(v) for v in box]
     crop_x1 = max(0, x1 - pad_x)
     crop_y1 = max(0, y1 - pad_y)
     crop_x2 = min(lebar_img, x2 + pad_x)
@@ -1068,34 +1079,50 @@ def buat_crop_lega_tapi_tidak_nyamber(box, semua_box, lebar_img, tinggi_img, pad
 
     box_w = max(1, x2 - x1)
     box_h = max(1, y2 - y1)
+    batas = float(getattr(config, "OVERLAP_BATAS_CROP", 0.35) or 0.0)
+    margin = max(1, int(_EDGE_MARGIN))
 
     for other in semua_box:
         if other == box:
             continue
-
-        ox1, oy1, ox2, oy2 = other
+        try:
+            ox1, oy1, ox2, oy2 = [int(v) for v in other]
+        except (TypeError, ValueError):
+            continue
+        if ox2 <= ox1 or oy2 <= oy1:
+            continue
+        if (ox1, oy1, ox2, oy2) == (x1, y1, x2, y2):
+            continue
         other_w = max(1, ox2 - ox1)
         other_h = max(1, oy2 - oy1)
 
-        ix1, iy1 = max(x1, ox1), max(y1, oy1)
-        ix2, iy2 = min(x2, ox2), min(y2, oy2)
-        if ix2 <= ix1 or iy2 <= iy1:
-            continue
-
-        overlap_x = _overlap_1d(x1, x2, ox1, ox2) / float(min(box_w, other_w))
+        # Tetangga di kiri/kanan: batasi sisi horizontal crop hanya bila
+        # irisan vertikal cukup besar (bukan sekadar sudut diagonal).
         overlap_y = _overlap_1d(y1, y2, oy1, oy2) / float(min(box_h, other_h))
+        if overlap_y >= batas:
+            if ox1 >= x2:  # tetangga di kanan
+                if crop_x2 > ox1 - margin:
+                    crop_x2 = max(x2, ox1 - margin)
+            elif ox2 <= x1:  # tetangga di kiri
+                if crop_x1 < ox2 + margin:
+                    crop_x1 = min(x1, ox2 + margin)
 
-        if overlap_x >= config.OVERLAP_BATAS_CROP:
-            if ix1 >= x2:
-                crop_x2 = min(crop_x2, x2 + _EDGE_MARGIN)
-            elif ix2 <= x1:
-                crop_x1 = max(crop_x1, x1 - _EDGE_MARGIN)
+        # Tetangga di atas/bawah: batasi sisi vertikal crop bila irisan
+        # horizontal cukup besar.
+        overlap_x = _overlap_1d(x1, x2, ox1, ox2) / float(min(box_w, other_w))
+        if overlap_x >= batas:
+            if oy1 >= y2:  # tetangga di bawah
+                if crop_y2 > oy1 - margin:
+                    crop_y2 = max(y2, oy1 - margin)
+            elif oy2 <= y1:  # tetangga di atas
+                if crop_y1 < oy2 + margin:
+                    crop_y1 = min(y1, oy2 + margin)
 
-        if overlap_y >= config.OVERLAP_BATAS_CROP:
-            if iy1 >= y2:
-                crop_y2 = min(crop_y2, y2 + _EDGE_MARGIN)
-            elif iy2 <= y1:
-                crop_y1 = max(crop_y1, y1 - _EDGE_MARGIN)
+    # Jaga agar pembatasan tidak membuat crop lebih sempit dari box sendiri.
+    crop_x1 = max(0, min(crop_x1, x1))
+    crop_y1 = max(0, min(crop_y1, y1))
+    crop_x2 = min(lebar_img, max(crop_x2, x2))
+    crop_y2 = min(tinggi_img, max(crop_y2, y2))
 
     return int(crop_x1), int(crop_y1), int(crop_x2), int(crop_y2)
 
@@ -1451,6 +1478,31 @@ def _lebar_teks(draw, value, font):
     return bbox[2] - bbox[0]
 
 
+# A word may stick out of the bubble by at most this many letters without
+# being hyphenated.  A small spill (1-2 letters) reads better as one whole
+# word than as a hyphenated scrap; hyphenation only triggers when 3 or more
+# letters would overflow.  This constant is the maximum tolerated overflow,
+# so hyphenation starts at _BATAS_HURUF_MELUBER + 1 letters.
+_BATAS_HURUF_MELUBER = 2
+
+
+def _hitung_huruf_meluber(draw, word, font, limit):
+    """Hitung glyph yang keluar dari ``limit`` (termasuk tanda baca/simbol).
+
+    Prefix terpanjang yang muat dicari, lalu semua glyph yang terlihat di
+    sisanya dihitung (bukan hanya alfanumerik), sehingga "..." dan simbol
+    seperti hati ikut dianggap luberan.
+    """
+    word = str(word)
+    fit = 0
+    for idx in range(1, len(word) + 1):
+        if _lebar_teks(draw, word[:idx], font) <= float(limit):
+            fit = idx
+        else:
+            break
+    return sum(1 for ch in word[fit:] if not ch.isspace())
+
+
 def potong_kata_panjang(draw, word, font, max_w, allow_hyphen=None, split_w=None):
     """Split one over-wide word into hyphenated chunks that fit ``max_w``.
 
@@ -1462,6 +1514,10 @@ def potong_kata_panjang(draw, word, font, max_w, allow_hyphen=None, split_w=None
     (that becomes an unreadable vertical stack on a narrow bubble).  Instead
     the word is returned whole so the caller can let it overflow
     horizontally rather than chop it into 1-letter lines.
+
+    A small overflow of 1-2 trailing letters is also kept whole (allowed to
+    spill slightly past the bubble); hyphenation only runs when at least 3
+    letters would be outside.
 
     ``split_w`` is the width at which a word is ALLOWED to be broken (usually
     the balloon width).  Without it, ``max_w`` (the narrow design column) is
@@ -1488,39 +1544,74 @@ def potong_kata_panjang(draw, word, font, max_w, allow_hyphen=None, split_w=None
     if not allow_hyphen:
         return [word]
 
+    # Small spill: let the whole word overflow instead of hyphenating.
+    if _hitung_huruf_meluber(draw, word, font, limit) <= _BATAS_HURUF_MELUBER:
+        return [word]
+
     chunks = []
     remaining = word
     while remaining:
-        if _lebar_teks(draw, remaining, font) <= limit:
+        if (
+            _lebar_teks(draw, remaining, font) <= limit
+            or _hitung_huruf_meluber(draw, remaining, font, limit)
+            <= _BATAS_HURUF_MELUBER
+        ):
             chunks.append(remaining)
             break
 
-        # Longest prefix that still fits together with its trailing hyphen.
-        lo, hi = 1, len(remaining) - 1
-        best = 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if _lebar_teks(draw, remaining[:mid] + "-", font) <= limit:
-                best = mid
-                lo = mid + 1
-            else:
-                hi = mid - 1
-
-        # Never leave a scrap (1-3 letters) on the following line: a lone
-        # "R." makes the bubble look full and is harder to read than a whole
-        # word.  Step back to a split point that leaves >= 4 letters.
         def _letters(value):
             return sum(1 for ch in value if ch.isalnum())
 
-        while best >= 1 and _letters(remaining[best:]) < 4:
-            best -= 1
-        if best < 1:
-            # Cannot split without a scrap; keep the word whole (it may
-            # overflow a little instead of becoming a one-letter column).
-            return [word]
-        chunks.append(remaining[:best] + "-")
-        remaining = remaining[best:]
+        # Utamakan titik potong pada tanda hubung yang SUDAH ada (mis.
+        # "TERUS-TERUSAN..." -> "TERUS-" / "TERUSAN...") supaya tidak
+        # menghasilkan tanda hubung ganda ("TERUS-T-").
+        best = 0
+        for pos in range(len(remaining) - 1, 0, -1):
+            if remaining[pos - 1] != "-":
+                continue
+            if _letters(remaining[pos:]) < 4:
+                continue
+            if _lebar_teks(draw, remaining[:pos], font) <= limit:
+                best = pos
+                break
 
+        if best < 1:
+            # Longest prefix that still fits together with its trailing hyphen.
+            lo, hi = 1, len(remaining) - 1
+            best = 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = remaining[:mid]
+                if not cand.endswith("-"):
+                    cand += "-"
+                if _lebar_teks(draw, cand, font) <= limit:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+
+            # Never leave a scrap (1-3 letters) on the following line: a lone
+            # "R." makes the bubble look full and is harder to read than a whole
+            # word.  Step back to a split point that leaves >= 4 letters.
+            while best >= 1 and _letters(remaining[best:]) < 4:
+                best -= 1
+        if best < 1:
+            # Cannot split without a scrap: keep the remaining tail whole
+            # instead of throwing away the chunks already split off.
+            chunks.append(remaining)
+            break
+
+        chunk = remaining[:best]
+        rest = remaining[best:]
+        if chunk.endswith("-"):
+            pass  # sudah ada tanda hubung
+        elif rest.startswith("-"):
+            chunk += "-"      # pakai tanda hubung yang sudah ada di sisa
+            rest = rest[1:]
+        else:
+            chunk += "-"
+        chunks.append(chunk)
+        remaining = rest
     return chunks
 
 
@@ -1534,6 +1625,13 @@ def pecah_kata_hyphen_jika_panjang(
 
     if allow_hyphen is None:
         allow_hyphen = not bool(getattr(config, "larang_potong_per_huruf", False))
+
+    if (
+        allow_hyphen
+        and _hitung_huruf_meluber(draw, word, font, limit)
+        <= _BATAS_HURUF_MELUBER
+    ):
+        return [word]
 
     # Keep hyphenation that the model already produced ("GU-LISAH",
     # "SE-MUANYA"), and hyphenate any part that is still too wide.
@@ -1569,6 +1667,39 @@ def pecah_kata_hyphen_jika_panjang(
     )
 
 
+_ELIPSIS_RE = re.compile(r"(?<=[A-Za-z0-9])(?:\.{3,}|…)(?=[A-Za-z0-9])")
+
+
+def _pecah_kata_pada_elipsis(word):
+    """Split a word that runs into the next clause after an ellipsis.
+
+    Indonesian translations sometimes arrive as ``BEGITULAH...SEBALIKNYA``
+    without a space after ``...``.  Treated as one word, the wrapper cannot
+    break there and the two clauses are glued into one long line.  Keep the
+    ellipsis attached to the preceding word, but force a new line before the
+    next segment.  ``TUNGGU...?`` is left intact because the ellipsis is
+    followed by punctuation, not by another word.
+
+    Returns ``[(piece, force_break_before), ...]``.
+    """
+    word = str(word)
+    matches = list(_ELIPSIS_RE.finditer(word))
+    if not matches:
+        return [(word, False)]
+
+    segments = []
+    start = 0
+    for match in matches:
+        end = match.end()
+        if end <= start:
+            continue
+        segments.append((word[start:end], bool(segments)))
+        start = end
+    if start < len(word):
+        segments.append((word[start:], True))
+    return segments or [(word, False)]
+
+
 def bungkus_teks_per_kata(
     draw, text, font, max_w, stats=None, allow_hyphen=None, split_w=None
 ):
@@ -1588,28 +1719,43 @@ def bungkus_teks_per_kata(
 
     # Each entry is (piece, separator-before-piece). Chunks of a hyphenated
     # word are glued with "" so they never gain a stray space on the line.
+    # ``\n`` is a forced break after an ellipsis, so the next clause does not
+    # get glued onto the same long line.
     pieces = []
     split_words = 0
     for word in raw_words:
-        chunks = pecah_kata_hyphen_jika_panjang(
-            draw, word, font, max_w, allow_hyphen=allow_hyphen,
-            split_w=split_w,
+        segments = (
+            _pecah_kata_pada_elipsis(word) if word_sep == " " else [(word, False)]
         )
-        # ``len(chunks) > 1`` means this word had to be broken (hyphenated) to
-        # fit max_w.  The font-size picker uses this to prefer a size that
-        # keeps whole words intact instead of bloating the font and chopping
-        # many words into jagged vertical fragments.
-        if len(chunks) > 1:
-            split_words += 1
-        for i, chunk in enumerate(chunks):
-            if i == 0:
-                pieces.append((chunk, word_sep if pieces else ""))
-            else:
-                pieces.append((chunk, ""))
+        for segment, force_break in segments:
+            chunks = pecah_kata_hyphen_jika_panjang(
+                draw, segment, font, max_w, allow_hyphen=allow_hyphen,
+                split_w=split_w,
+            )
+            # ``len(chunks) > 1`` means this word had to be broken (hyphenated)
+            # to fit max_w.  The font-size picker uses this to prefer a size
+            # that keeps whole words intact instead of bloating the font and
+            # chopping many words into jagged vertical fragments.
+            if len(chunks) > 1:
+                split_words += 1
+            for i, chunk in enumerate(chunks):
+                if i == 0:
+                    if force_break:
+                        separator = "\n"
+                    else:
+                        separator = word_sep if pieces else ""
+                else:
+                    separator = ""
+                pieces.append((chunk, separator))
 
     lines = []
     current = ""
     for piece, separator in pieces:
+        if separator == "\n":
+            if current:
+                lines.append(current)
+            current = piece
+            continue
         candidate = current + separator + piece if current else piece
         if _lebar_teks(draw, candidate, font) <= max_w:
             current = candidate
@@ -1751,6 +1897,145 @@ def tulis_teks_jepang_vertikal(draw, text, font_func, x1, y1, x2, y2, setting,
             )
             curr_y += best_font_size
         start_x -= best_font_size
+
+
+_VERTICAL_TEXT_MIN_CHARS = 4
+_VERTICAL_TEXT_MAX_CHARS = 6
+_VERTICAL_TEXT_MAX_WIDTH = 120
+
+
+def teks_vertikal_cocok(text, box_width, box_height, free_text=False,
+                        balloon_box=None):
+    """True when a short word should be stacked vertically in a narrow balloon.
+
+    Only genuinely narrow, tall balloons qualify (actual balloon width <=
+    WIDEN_NARROW_MAX_WIDTH and height > 2x width).  Normal bubbles, free text,
+    multi-word lines, non-Latin text and long words keep the existing
+    horizontal renderer unchanged.
+    """
+    if free_text:
+        return False
+    if not bool(getattr(config, "WIDEN_NARROW_BOX", True)):
+        return False
+    raw = str(text or "").strip()
+    if not raw or has_non_latin(raw):
+        return False
+    tokens = raw.split()
+    if len(tokens) != 1:
+        return False
+    compact = tokens[0]
+    if not (_VERTICAL_TEXT_MIN_CHARS <= len(compact) <= _VERTICAL_TEXT_MAX_CHARS):
+        return False
+    if not compact.isascii() or not any(ch.isalnum() for ch in compact):
+        return False
+    draw_w = max(1, int(box_width))
+    draw_h = max(1, int(box_height))
+    if balloon_box:
+        bw = max(1, int(balloon_box[2]) - int(balloon_box[0]))
+        bh = max(1, int(balloon_box[3]) - int(balloon_box[1]))
+    else:
+        bw, bh = draw_w, draw_h
+    max_w = int(getattr(config, "WIDEN_NARROW_MAX_WIDTH", 120) or 120)
+    max_w = max(1, min(max_w, _VERTICAL_TEXT_MAX_WIDTH))
+    if bw > max_w or bh <= bw * 2:
+        return False
+    # The actual draw area must also be tall/narrow enough for a column.
+    if draw_h <= draw_w * 1.5:
+        return False
+    return True
+
+
+def tulis_teks_vertikal_latin(draw, text, x1, y1, x2, y2, setting,
+                              target_language, text_color, stroke_color,
+                              outline=True, free_text=False, balloon_box=None,
+                              measure_only=False, return_lines=False,
+                              line_shifts=None):
+    """Render one short Latin word as a centred vertical column (tategaki).
+
+    Used only for genuinely narrow balloons where horizontal layout would
+    either hyphen-split the word ("H-1-2-3") or widen the box and shrink the
+    font.  Supports the same measure/shift protocol as the horizontal path so
+    misplaced-line collision handling still works.
+    """
+    text = str(text).upper()
+    chars = [ch for ch in text if not ch.isspace()]
+    box_width = max(1, x2 - x1)
+    box_height = max(1, y2 - y1)
+    max_w = box_width * setting["skala_w"]
+    max_h = box_height * setting["skala_h"]
+    max_font_size = int(setting.get("max_font", 76))
+    min_font_size = int(setting.get("min_font", 8))
+    floor_size = int(setting.get("font_floor", 6))
+    balloon = [int(v) for v in balloon_box] if balloon_box else None
+
+    def _measure(f_size):
+        font = get_font_for_text(text, f_size, target_language)
+        gap = max(0, int(round(f_size * 0.04)))
+        stroke_w = _outline_width(f_size, free_text) if outline else 0
+        widest = 0
+        for ch in chars:
+            bb = draw.textbbox((0, 0), ch, font=font)
+            widest = max(widest, bb[2] - bb[0])
+        widest += 2 * stroke_w
+        tall = len(chars) * (f_size + gap) - gap + 2 * stroke_w
+        return font, gap, stroke_w, widest, tall
+
+    best = None
+    for f_size in range(max(6, max_font_size), 5, -1):
+        font, gap, stroke_w, width, height = _measure(f_size)
+        if width <= max_w and height <= max_h:
+            best = (f_size, font, gap, stroke_w, width, height)
+            break
+    if best is None:
+        f_size = max(6, min(min_font_size, max(6, max_font_size)))
+        font, gap, stroke_w, width, height = _measure(f_size)
+        best = (f_size, font, gap, stroke_w, width, height)
+
+    f_size, font, gap, stroke_w, width, height = best
+    if f_size < floor_size:
+        alt = _measure(floor_size)
+        if alt[3] <= max_w and alt[4] <= max_h:
+            f_size, font, gap, stroke_w, width, height = (
+                floor_size, alt[0], alt[1], alt[2], alt[3], alt[4]
+            )
+
+    cell = f_size + gap
+    center_x = x1 + box_width / 2.0
+    top_y = y1 + (box_height - height) / 2.0 + stroke_w
+    line_items = []
+    for idx, ch in enumerate(chars):
+        glyph_bb = draw.textbbox((0, 0), ch, font=font)
+        gw = glyph_bb[2] - glyph_bb[0]
+        gh = glyph_bb[3] - glyph_bb[1]
+        cell_top = top_y + idx * cell
+        gx = center_x - gw / 2.0 - glyph_bb[0]
+        gy = cell_top + (f_size - gh) / 2.0 - glyph_bb[1]
+        dx = 0 if not line_shifts else int(line_shifts.get(idx, 0))
+        px = gx + dx
+        bbox = draw.textbbox(
+            (px, gy), ch, font=font, anchor="la", stroke_width=stroke_w
+        )
+        line_items.append({
+            "i": idx, "text": ch, "x": px, "y": gy, "anchor": "la",
+            "bbox": [int(v) for v in bbox],
+            "font": int(f_size), "balloon": balloon,
+        })
+
+    if not measure_only:
+        for item in line_items:
+            draw.text(
+                (item["x"], item["y"]), item["text"], font=font,
+                fill=text_color, anchor="la", stroke_width=stroke_w,
+                stroke_fill=stroke_color,
+            )
+    if measure_only or return_lines:
+        return line_items
+    return (
+        int(center_x - width / 2.0),
+        int(y1 + (box_height - height) / 2.0),
+        int(center_x + width / 2.0),
+        int(y1 + (box_height + height) / 2.0),
+    )
 
 
 def _shape_width_profile(shape):
@@ -2013,6 +2298,319 @@ def _fallback_line_items(layouts, line_shifts, font_size, balloon_box,
     return items
 
 
+def _fallback_runs_for(draw, text, primary_font, fallback_fonts):
+    runs = []
+    for ch in str(text):
+        rf = primary_font
+        if ch not in " \t" and not font_has_glyph(primary_font, ch):
+            rf = None
+            for cand in fallback_fonts:
+                if font_has_glyph(cand, ch):
+                    rf = cand
+                    break
+            if rf is None:
+                rf = primary_font
+        if runs and runs[-1][1] is rf:
+            runs[-1][0].append(ch)
+        else:
+            runs.append(([ch], rf))
+    return [("".join(chars), f) for chars, f in runs]
+
+
+def _fallback_measure_piece(draw, text, primary_font, fallback_fonts):
+    total = 0.0
+    for t, f in _fallback_runs_for(draw, text, primary_font, fallback_fonts):
+        total += draw.textlength(t, font=f)
+    return total
+
+
+def _fallback_hyphen_word(draw, word, limit, primary_font, fallback_fonts):
+    """Pecah satu kata yang butuh tempat, sadar font fallback.
+
+    Menghormati tanda hubung yang sudah ada dan tidak menghasilkan "-"
+    ganda.
+    """
+    def W(s):
+        return _fallback_measure_piece(draw, s, primary_font, fallback_fonts)
+
+    if W(word) <= limit:
+        return [word]
+    chunks = []
+    remaining = word
+    while remaining:
+        if W(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        best = 0
+        for pos in range(len(remaining) - 1, 0, -1):
+            if remaining[pos - 1] != "-":
+                continue
+            if sum(1 for c in remaining[pos:] if c.isalnum()) < 4:
+                continue
+            if W(remaining[:pos]) <= limit:
+                best = pos
+                break
+        if best < 1:
+            lo, hi = 1, len(remaining) - 1
+            best = 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = remaining[:mid]
+                if not cand.endswith("-"):
+                    cand += "-"
+                if W(cand) <= limit:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            while best >= 1 and sum(1 for c in remaining[best:] if c.isalnum()) < 4:
+                best -= 1
+        if best < 1:
+            # Tidak bisa dipecah lagi tanpa meninggalkan potongan <4 huruf:
+            # biarkan sisa ini utuh sebagai potongan terakhir.
+            chunks.append(remaining)
+            break
+        chunk = remaining[:best]
+        rest = remaining[best:]
+        if chunk.endswith("-"):
+            pass
+        elif rest.startswith("-"):
+            chunk += "-"
+            rest = rest[1:]
+        else:
+            chunk += "-"
+        chunks.append(chunk)
+        remaining = rest
+    return chunks or [word]
+
+
+def _fallback_split_line(draw, text, limit, primary_font, fallback_fonts):
+    def W(s):
+        return _fallback_measure_piece(draw, s, primary_font, fallback_fonts)
+
+    text = str(text)
+    if W(text) <= limit:
+        return [text]
+    # Aturan luberan: hitung semua glyph terlihat yang tidak muat.
+    fit = 0
+    for idx in range(1, len(text) + 1):
+        if W(text[:idx]) <= limit:
+            fit = idx
+        else:
+            break
+    if sum(1 for c in text[fit:] if not c.isspace()) <= _BATAS_HURUF_MELUBER:
+        return [text]
+
+    tokens = text.split()
+    if len(tokens) <= 1:
+        if len([c for c in text if c.isalnum()]) <= 4:
+            return [text]
+        return _fallback_hyphen_word(draw, text, limit, primary_font, fallback_fonts)
+    lines, cur = [], ""
+    for tok in tokens:
+        cand = (cur + " " + tok).strip()
+        if W(cand) <= limit:
+            cur = cand
+            continue
+        if cur:
+            lines.append(cur)
+            cur = ""
+        if W(tok) <= limit:
+            cur = tok
+        elif len([c for c in tok if c.isalnum()]) <= 4:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            lines.append(tok)
+        else:
+            pieces = _fallback_hyphen_word(draw, tok, limit, primary_font, fallback_fonts)
+            lines.extend(pieces[:-1])
+            cur = pieces[-1]
+    if cur:
+        lines.append(cur)
+    return lines or [text]
+
+
+def _plan_fallback_row(draw, text, primary_font, fallback_fonts, center_x,
+                       baseline, stroke_w):
+    """Susun satu baris (bisa campur font) di tengah ``center_x``.
+
+    Mengembalikan (x_awal, runs, bbox) tanpa menggambar, supaya posisi semua
+    baris bisa dikoreksi vertikal sebelum digambar.
+    """
+    runs = _fallback_runs_for(draw, text, primary_font, fallback_fonts)
+    widths = [draw.textlength(t, font=f) for t, f in runs]
+    total = sum(widths)
+    x = center_x - total / 2.0
+    rx = x
+    placed = []
+    bbox = None
+    for (run_text, run_font), width in zip(runs, widths):
+        placed.append((rx, run_text, run_font))
+        rb = draw.textbbox(
+            (rx, baseline), run_text, font=run_font, anchor="ls",
+            stroke_width=stroke_w,
+        )
+        if bbox is None:
+            bbox = [rb[0], rb[1], rb[2], rb[3]]
+        else:
+            bbox = [
+                min(bbox[0], rb[0]), min(bbox[1], rb[1]),
+                max(bbox[2], rb[2]), max(bbox[3], rb[3]),
+            ]
+        rx += width
+    if bbox is None:
+        bbox = [x, baseline, x, baseline]
+    return x, placed, [int(v) for v in bbox]
+
+
+def _draw_fallback_with_shifts(draw, layouts, line_shifts, primary_font,
+                               fallback_fonts, balloon_box, spacing,
+                               fill, stroke_w, stroke_fill):
+    """Gambar teks fallback + aturan hyphen saat baris keluar balon.
+
+    - Geseran per baris di-clamp ke dalam balon bila barisnya sebenarnya muat,
+      sehingga baris tidak terdorong keluar / tidak sejajar tengah.
+    - Jika baris memang lebih lebar dari balon, pecah di titik hyphen yang
+      wajar lalu setiap potongan dipusatkan di dalam balon (bukan menempel
+      tepi kiri/kanan).
+    - Blok yang bertambah tinggi digeser ke atas seperlunya agar tetap masuk
+      balon secara vertikal.
+    """
+    balloon = [int(v) for v in balloon_box] if balloon_box else None
+    ascent, descent = primary_font.getmetrics()
+    line_step = ascent + descent + spacing
+    inner_l = inner_r = None
+    inner_width = None
+    if balloon:
+        inner_l = balloon[0] + 1
+        inner_r = balloon[2] - 1
+        inner_width = max(1, inner_r - inner_l)
+    block_center_x = None
+    if balloon:
+        block_center_x = (balloon[0] + balloon[2]) / 2.0
+    elif layouts:
+        block_center_x = (
+            layouts[0]["bbox"][0] + layouts[0]["bbox"][2]
+        ) / 2.0
+
+    rows = []
+    extra_y = 0.0
+    for layout in layouts:
+        base_bb = layout["bbox"]
+        base_width = base_bb[2] - base_bb[0]
+        dx = 0 if not line_shifts else int(line_shifts.get(layout["i"], 0))
+
+        # Baris yang muat di balon: clamp geserannya agar tetap di dalam balon.
+        # Geseran hasil resolver bisa saja diukur dari layout lama yang lebih
+        # lebar; setelah wrap diperbaiki, baris ini sudah muat dan tidak perlu
+        # didorong keluar (hati ikut keluar, teks tidak lagi di tengah).
+        if balloon:
+            if base_width <= inner_width:
+                lo = inner_l - base_bb[0]
+                hi = inner_r - base_bb[2]
+                if lo <= hi and not (lo <= dx <= hi):
+                    # Geseran yang membuat baris keluar balon diabaikan; baris
+                    # kembali ke posisi tengah layout-nya (bukan menempel tepi).
+                    dx = 0 if lo <= 0 <= hi else max(lo, min(hi, dx))
+            else:
+                # Baris sudah lebih lebar dari balon: jangan tambah geseran
+                # yang membuatnya makin keluar; pusatkan di balon.
+                dx = int(round(
+                    block_center_x - (base_bb[0] + base_bb[2]) / 2.0
+                ))
+
+        pieces = None
+        if balloon and base_width > inner_width:
+            # Baris memang lebih lebar dari balon: pecah, lalu pusatkan tiap
+            # potongan di balon (bukan menempel di tepi tempat baris tergeser).
+            split_w = max(8.0, inner_width - 2.0 * max(1.0, float(stroke_w)))
+            pieces = _fallback_split_line(
+                draw, layout["text"], split_w, primary_font, fallback_fonts
+            )
+            if len(pieces) <= 1:
+                pieces = None
+
+        if pieces:
+            yy = layout["baseline"] + extra_y
+            for k, piece in enumerate(pieces):
+                _, runs, bbox = _plan_fallback_row(
+                    draw, piece, primary_font, fallback_fonts,
+                    block_center_x, yy, stroke_w,
+                )
+                # Jaga potongan yang lebih kecil tetap dekat posisi baris asal
+                # namun tidak keluar dari balon.
+                if balloon:
+                    w = bbox[2] - bbox[0]
+                    cx = block_center_x
+                    if w <= inner_width:
+                        cx = max(inner_l + w / 2.0,
+                                 min(inner_r - w / 2.0, cx))
+                    if abs(cx - block_center_x) > 0.01:
+                        _, runs, bbox = _plan_fallback_row(
+                            draw, piece, primary_font, fallback_fonts,
+                            cx, yy, stroke_w,
+                        )
+                rows.append({
+                    "layout_i": layout["i"], "text": piece,
+                    "baseline": yy, "runs": runs, "bbox": bbox,
+                    "start_x": runs[0][0] if runs else block_center_x,
+                })
+                if k < len(pieces) - 1:
+                    yy += line_step
+            extra_y += (len(pieces) - 1) * line_step
+        else:
+            yy = layout["baseline"] + extra_y
+            runs = [
+                (x + dx, run_text, run_font)
+                for x, run_text, run_font in layout["runs"]
+            ]
+            bb = [
+                int(base_bb[0] + dx), int(base_bb[1] + extra_y),
+                int(base_bb[2] + dx), int(base_bb[3] + extra_y),
+            ]
+            rows.append({
+                "layout_i": layout["i"], "text": layout["text"],
+                "baseline": yy, "runs": runs, "bbox": bb,
+                "start_x": layout["start_x"] + dx,
+            })
+
+    # Koreksi vertikal: bila baris tambahan mendorong blok keluar bawah balon,
+    # geser seluruh blok ke atas sejauh ruang yang masih tersedia.
+    if balloon and rows:
+        min_y = min(r["bbox"][1] for r in rows)
+        max_y = max(r["bbox"][3] for r in rows)
+        if max_y > balloon[3] - 1:
+            over = max_y - (balloon[3] - 1)
+            room_up = max(0, min_y - (balloon[1] + 1))
+            dy = -min(over, room_up)
+            if dy:
+                for r in rows:
+                    r["baseline"] += dy
+                    r["bbox"] = [
+                        r["bbox"][0], r["bbox"][1] + int(dy),
+                        r["bbox"][2], r["bbox"][3] + int(dy),
+                    ]
+
+    drawn = []
+    for r in rows:
+        for x, run_text, run_font in r["runs"]:
+            draw.text(
+                (x, r["baseline"]), run_text, font=run_font,
+                fill=fill, anchor="ls", stroke_width=stroke_w,
+                stroke_fill=stroke_fill,
+            )
+        bb = [int(v) for v in r["bbox"]]
+        drawn.append({
+            "i": r["layout_i"], "text": r["text"],
+            "x": r["start_x"], "y": r["baseline"],
+            "anchor": "ls", "bbox": bb, "draw_bbox": bb,
+            "font": int(getattr(primary_font, "size", 0)),
+            "balloon": balloon,
+        })
+    return drawn
+
+
 def _draw_multiline_with_fallback(draw, text, primary_font, fallback_fonts,
                                   left_x, top_y, text_width, text_height,
                                   spacing, fill, stroke_w, stroke_fill,
@@ -2074,6 +2672,17 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
         tulis_teks_jepang_vertikal(draw, text, get_font_for_text, x1, y1, x2, y2, setting,
                                    outline=outline, free_text=free_text)
         return
+
+    if teks_vertikal_cocok(
+        text, box_width, box_height, free_text=free_text,
+        balloon_box=balloon_box,
+    ):
+        return tulis_teks_vertikal_latin(
+            draw, text, x1, y1, x2, y2, setting, target_language,
+            text_color, stroke_color, outline=outline, free_text=free_text,
+            balloon_box=balloon_box, measure_only=measure_only,
+            return_lines=return_lines, line_shifts=line_shifts,
+        )
 
     if not has_non_latin(text):
         # Per user request: ALL Latin text is uppercase so the glyphs always
@@ -2402,17 +3011,12 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
                 return line_items
 
     if uses_fallback:
-        _draw_multiline_with_fallback(
-            draw, best_wrap, font, fallback_fonts,
-            center_x, center_y, text_width, text_height, best_spacing,
-            text_color, stroke_w, stroke_color,
-            line_shifts=line_shifts, layouts=fallback_layouts,
+        drawn_fb = _draw_fallback_with_shifts(
+            draw, fallback_layouts, line_shifts, font, fallback_fonts,
+            balloon_box, best_spacing, text_color, stroke_w, stroke_color,
         )
         if return_lines:
-            line_items = _fallback_line_items(
-                fallback_layouts, line_shifts, best_font_size, balloon_box,
-                shifted=True,
-            )
+            line_items = drawn_fb
     elif line_items is not None:
         balloon = [int(v) for v in balloon_box] if balloon_box else None
         ascent, descent = font.getmetrics()
@@ -2465,74 +3069,122 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
                 lines.append(cur)
             return lines or [str(word)]
 
+        inner_l = inner_r = inner_width = None
+        if balloon:
+            inner_l = balloon[0] + 1
+            inner_r = balloon[2] - 1
+            inner_width = max(1, inner_r - inner_l)
+        block_cx = (balloon[0] + balloon[2]) / 2.0 if balloon else center_x
+
+        rows = []
         extra_y = 0
-        drawn_lines = []
         for item in line_items:
+            base_bb = item["bbox"]
+            base_width = base_bb[2] - base_bb[0]
             dx = 0 if not line_shifts else line_shifts.get(item["i"], 0)
-            bb = [
-                item["bbox"][0] + dx, item["bbox"][1] + extra_y,
-                item["bbox"][2] + dx, item["bbox"][3] + extra_y,
-            ]
-            # Rule: shifted text that leaves its own balloon is hyphenated so
-            # the remainder stays inside the bubble (never pushed onto the
-            # neighbour or onto the artwork).
-            limit_left = limit_right = None
+
+            # Baris yang muat di balon: clamp geseran agar tidak keluar balon.
+            # Geseran bisa berasal dari pengukuran layout lama yang lebih lebar;
+            # setelah wrap/hyphen diperbaiki baris ini muat tanpa didorong keluar.
             if balloon:
-                tol_x = max(4.0, (balloon[2] - balloon[0]) * 0.02)
-                if bb[2] > balloon[2] + tol_x:
-                    limit_left = max(bb[0], balloon[0] + 1)
-                    avail = balloon[2] - limit_left
-                elif bb[0] < balloon[0] - tol_x:
-                    limit_right = min(bb[2], balloon[2] - 1)
-                    avail = limit_right - balloon[0]
+                if base_width <= inner_width:
+                    lo = inner_l - base_bb[0]
+                    hi = inner_r - base_bb[2]
+                    if lo <= hi and not (lo <= dx <= hi):
+                        # Geseran yang mendorong baris keluar balon diabaikan
+                        # agar baris tetap sejajar tengah dengan baris lain.
+                        dx = 0 if lo <= 0 <= hi else max(lo, min(hi, dx))
                 else:
-                    avail = None
-            else:
-                avail = None
+                    # Baris sudah lebih lebar dari balon: jangan tambah
+                    # geseran yang membuatnya makin keluar; pusatkan.
+                    dx = int(round(
+                        block_cx - (base_bb[0] + base_bb[2]) / 2.0
+                    ))
+
             pieces = None
-            if (dx and avail and avail >= 8
-                    and not item["text"].rstrip().endswith("-")):
-                pieces = _split_line(item["text"], avail)
-            if pieces and len(pieces) > 1:
+            if balloon and base_width > inner_width:
+                # Baris memang lebih lebar dari balon: pecah lalu pusatkan tiap
+                # potongan (jangan menempel tepi kiri/kanan bekas posisi geser).
+                split_w = max(
+                    8.0, inner_width - 2.0 * max(1.0, float(stroke_w))
+                )
+                pieces = _split_line(item["text"], split_w)
+                if len(pieces) <= 1:
+                    pieces = None
+
+            if pieces:
                 yy = item["y"] + extra_y
                 for k, piece in enumerate(pieces):
-                    if limit_left is not None:
-                        px = limit_left
-                        anchor = "la"
-                    else:
-                        px = limit_right
-                        anchor = "ra"
                     pbb = draw.textbbox(
-                        (px, yy), piece, font=font, anchor=anchor,
+                        (block_cx, yy), piece, font=font, anchor="ma",
                         stroke_width=stroke_w,
                     )
-                    draw.text(
-                        (px, yy), piece, font=font, fill=text_color,
-                        anchor=anchor, stroke_width=stroke_w,
-                        stroke_fill=stroke_color,
-                    )
-                    drawn_lines.append({
-                        "i": item["i"], "text": piece,
-                        "bbox": [int(v) for v in pbb],
-                        "draw_bbox": [int(v) for v in pbb],
-                        "font": int(best_font_size),
-                        "balloon": balloon,
+                    pbb = [int(v) for v in pbb]
+                    rows.append({
+                        "kind": "piece", "text": piece,
+                        "cx": block_cx, "top": yy, "bbox": pbb,
+                        "item": {
+                            "i": item["i"], "text": piece,
+                            "bbox": pbb, "draw_bbox": pbb,
+                            "font": int(best_font_size),
+                            "balloon": balloon,
+                        },
                     })
                     if k < len(pieces) - 1:
                         yy += line_h
                 extra_y += (len(pieces) - 1) * line_h
-                continue
-            item["draw_bbox"] = draw.textbbox(
-                (item["x"] + dx, item["y"] + extra_y), item["text"],
-                font=font, anchor=item["anchor"], stroke_width=stroke_w,
-            )
-            item["draw_bbox"] = [int(v) for v in item["draw_bbox"]]
-            draw.text(
-                (item["x"] + dx, item["y"] + extra_y), item["text"], font=font,
-                fill=text_color, anchor=item["anchor"],
-                stroke_width=stroke_w, stroke_fill=stroke_color,
-            )
-            drawn_lines.append(item)
+            else:
+                yy = item["y"] + extra_y
+                tx = item["x"] + dx
+                bb = draw.textbbox(
+                    (tx, yy), item["text"], font=font, anchor=item["anchor"],
+                    stroke_width=stroke_w,
+                )
+                bb = [int(v) for v in bb]
+                new_item = dict(item)
+                new_item["draw_bbox"] = bb
+                rows.append({
+                    "kind": "normal", "text": item["text"],
+                    "x": tx, "top": yy, "anchor": item["anchor"],
+                    "bbox": bb, "item": new_item,
+                })
+
+        # Koreksi vertikal: bila baris tambahan mendorong blok keluar bawah
+        # balon, geser seluruh blok ke atas seperlunya.
+        if balloon and rows:
+            min_y = min(r["bbox"][1] for r in rows)
+            max_y = max(r["bbox"][3] for r in rows)
+            if max_y > balloon[3] - 1:
+                over = max_y - (balloon[3] - 1)
+                room_up = max(0, min_y - (balloon[1] + 1))
+                dy = -min(over, room_up)
+                if dy:
+                    dy_i = int(dy)
+                    for r in rows:
+                        r["top"] += dy_i
+                        r["bbox"] = [
+                            r["bbox"][0], r["bbox"][1] + dy_i,
+                            r["bbox"][2], r["bbox"][3] + dy_i,
+                        ]
+                        r["item"]["bbox"] = list(r["bbox"])
+                        if "draw_bbox" in r["item"]:
+                            r["item"]["draw_bbox"] = list(r["bbox"])
+
+        drawn_lines = []
+        for r in rows:
+            if r["kind"] == "piece":
+                draw.text(
+                    (r["cx"], r["top"]), r["text"], font=font,
+                    fill=text_color, anchor="ma",
+                    stroke_width=stroke_w, stroke_fill=stroke_color,
+                )
+            else:
+                draw.text(
+                    (r["x"], r["top"]), r["text"], font=font,
+                    fill=text_color, anchor=r["anchor"],
+                    stroke_width=stroke_w, stroke_fill=stroke_color,
+                )
+            drawn_lines.append(r["item"])
         line_items = drawn_lines
     else:
         draw.multiline_text(
