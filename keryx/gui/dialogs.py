@@ -307,6 +307,207 @@ class KeryxMessageDialog(ctk.CTkToplevel):
         self._finish(False)
 
 
+class KeryxChoiceDialog(ctk.CTkToplevel):
+    """Modal dialog with two or more explicit choices.
+
+    ``choices`` is a list of ``(label, value, tone)`` where ``tone`` is one of
+    ``"accent"``, ``"dark"`` or ``"danger"``.  Closing the dialog or pressing
+    Escape returns ``None`` so callers can distinguish cancel from a choice.
+    """
+
+    def __init__(
+        self,
+        parent,
+        title: str,
+        message: str,
+        choices,
+        *,
+        kind: str = "question",
+    ):
+        super().__init__(parent)
+        self.result = None
+        self._finished = False
+        self._choices = list(choices or [])
+        if not self._choices:
+            raise ValueError("choices tidak boleh kosong")
+
+        self.withdraw()
+        self.title(f"Keryx · {title}")
+        self.configure(fg_color=COLOR_BG)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        icon_char, icon_bg, icon_fg = _KIND_STYLE.get(
+            kind, _KIND_STYLE["question"]
+        )
+
+        card = ctk.CTkFrame(
+            self,
+            fg_color=COLOR_CARD,
+            border_width=1,
+            border_color=COLOR_BORDER_STRONG,
+            corner_radius=RADIUS_CARD,
+        )
+        card.pack(fill="both", expand=True, padx=8, pady=8)
+
+        content = ctk.CTkFrame(card, fg_color="transparent")
+        content.pack(fill="both", expand=True, padx=18, pady=(14, 12))
+        content.grid_columnconfigure(1, weight=1)
+
+        badge = ctk.CTkLabel(
+            content,
+            text=icon_char,
+            width=40,
+            height=40,
+            corner_radius=20,
+            fg_color=icon_bg,
+            text_color=icon_fg,
+            font=(FONT_UI, 17, "bold"),
+        )
+        badge.grid(row=0, column=0, sticky="nw", padx=(0, 12), pady=(1, 0))
+
+        header = ctk.CTkLabel(
+            content,
+            text=title,
+            font=(FONT_UI, 15, "bold"),
+            text_color=COLOR_WHITE,
+            anchor="w",
+            justify="left",
+        )
+        header.grid(row=0, column=1, sticky="ew", pady=(1, 3))
+
+        body = ctk.CTkLabel(
+            content,
+            text=message,
+            font=FONT_BODY,
+            text_color=COLOR_TEXT,
+            anchor="w",
+            justify="left",
+            wraplength=420,
+        )
+        body.grid(row=1, column=1, sticky="ew")
+
+        actions = ctk.CTkFrame(card, fg_color="transparent")
+        actions.pack(fill="x", padx=18, pady=(0, 14))
+
+        styles = {
+            "accent": (COLOR_ACCENT, COLOR_ACCENT_HOVER, COLOR_ACCENT_FG),
+            "dark": (
+                COLOR_DARK_BTN,
+                COLOR_DARK_BTN_HOVER,
+                COLOR_TEXT,
+            ),
+            "danger": (
+                COLOR_RED_BTN,
+                COLOR_RED_BTN_HOVER,
+                COLOR_WHITE,
+            ),
+        }
+        buttons = []
+        for label, value, tone in self._choices:
+            fg, hover, text_color = styles.get(tone, styles["dark"])
+            button = ctk.CTkButton(
+                actions,
+                text=str(label),
+                width=150,
+                height=33,
+                font=FONT_BUTTON,
+                fg_color=fg,
+                hover_color=hover,
+                border_width=0 if tone != "dark" else 1,
+                border_color=COLOR_BORDER_STRONG,
+                text_color=text_color,
+                corner_radius=RADIUS_CONTROL,
+                command=lambda v=value: self._finish(v),
+            )
+            button.pack(side="right", padx=(8, 0))
+            buttons.append(button)
+
+        self.bind("<Return>", lambda _event: self._finish(self._choices[0][1]))
+        self.bind("<KP_Enter>", lambda _event: self._finish(self._choices[0][1]))
+        self.bind("<Escape>", lambda _event: self._cancel())
+
+        self.update_idletasks()
+
+        try:
+            win_scale = float(self._get_window_scaling() or 1.0)
+        except Exception:
+            win_scale = 1.0
+        if win_scale <= 0:
+            win_scale = 1.0
+
+        req_w = max(1, self.winfo_reqwidth())
+        req_h = max(1, self.winfo_reqheight())
+        width = max(560, int(math.ceil(req_w / win_scale)))
+        height = max(1, int(math.ceil(req_h / win_scale)))
+        phys_w = max(1, round(width * win_scale))
+        phys_h = max(1, round(height * win_scale))
+
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        try:
+            parent.update_idletasks()
+            px, py = parent.winfo_rootx(), parent.winfo_rooty()
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+            if pw <= 1 or ph <= 1:
+                raise ValueError
+            x = px + (pw - phys_w) // 2
+            y = py + (ph - phys_h) // 2
+        except Exception:
+            x = (screen_w - phys_w) // 2
+            y = (screen_h - phys_h) // 2
+        x = min(max(0, x), max(0, screen_w - phys_w))
+        y = min(max(0, y), max(0, screen_h - phys_h))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        lock_toplevel_size(self, width, height, x, y)
+        self.deiconify()
+        self.lift()
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+        try:
+            self.focus_force()
+            buttons[0].focus_set()
+        except Exception:
+            pass
+
+    def _finish(self, value):
+        if self._finished:
+            return
+        self._finished = True
+        self.result = value
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    def _cancel(self):
+        self._finish(None)
+
+
+def choose(
+    parent,
+    title: str,
+    message: str,
+    choices,
+    *,
+    kind: str = "question",
+):
+    """Show a themed multi-choice dialog and return the chosen value."""
+    dialog = KeryxChoiceDialog(parent, title, message, choices, kind=kind)
+    try:
+        parent.wait_window(dialog)
+    except Exception:
+        pass
+    return dialog.result
+
+
 def confirm(
     parent,
     title: str,

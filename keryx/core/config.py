@@ -410,14 +410,14 @@ TWEAKABLE_PARAMS = {
     },
     "widen_narrow_box": {
         "attr": "widen_narrow_box", "type": "bool", "default": True,
-        "desc": "Auto-widen tall narrow boxes so horizontal text does not stack vertically.",
-        "effect": "When ON, a draw box much taller than wide (height/width > 2) is widened (and height shrunk) so translated horizontal text does not collapse into a single-letter-per-line stack ('H-1-2-3'). When OFF, the box is left as-is."
+        "desc": "Auto-handle tall narrow boxes: short words vertically, others widened.",
+        "effect": "When ON, a short single word (4-6 ASCII chars) in a genuinely narrow balloon (width <= max, height/width > 2) is rendered as a centred vertical column inside the bubble. Longer text stays horizontal and much taller-than-wide boxes are widened so it does not collapse into a 1-letter-per-line stack. When OFF, boxes are left as-is."
     },
     "widen_narrow_max_width": {
         "attr": "widen_narrow_max_width", "type": "int", "default": 120,
         "min": 40, "max": 400,
-        "desc": "Max absolute box width (px) eligible for the PlacementBox auto-widen.",
-        "effect": "Only boxes that are BOTH much taller than wide AND at most this many px wide get widened. A 245x557 box (ratio 2.27) is excluded because 245px is already wide enough; slim columns like 50x130 or 60x170 are widened. Lower = fewer boxes widened."
+        "desc": "Max absolute box width (px) for narrow-box vertical/widen handling.",
+        "effect": "Only boxes that are BOTH much taller than wide AND at most this many px wide get handled (short words stacked vertically, longer text box widened). A 245x557 box (ratio 2.27) is excluded because 245px is already wide enough. Lower = fewer boxes handled."
     },
     "larang_potong_per_huruf": {
         "attr": "larang_potong_per_huruf", "type": "bool", "default": False,

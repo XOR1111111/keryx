@@ -25,10 +25,10 @@ from keryx.core.translator import (
 from keryx.core.version import APP_VER
 from keryx.gui.advanced_settings import AdvancedSettingsDialog
 from keryx.gui.debug_filter import DebugFilterDialog
-from keryx.gui.dialogs import confirm, place_toplevel, lock_toplevel_size
+from keryx.gui.dialogs import confirm, choose, place_toplevel, lock_toplevel_size
 from keryx.gui.widgets import QueueWriteDescriptor, RetroOptionMenu
 from keryx.core.services.usage_tracker import usage_tracker
-from keryx.core.services import api_pool_state, sfx_exclude
+from keryx.core.services import api_pool_state, sfx_exclude, workspace
 from keryx.gui.theme import (
     COLOR_BG, COLOR_BG_SOFT, COLOR_CARD, COLOR_WIDGET, COLOR_INPUT,
     COLOR_BORDER, COLOR_BORDER_STRONG, COLOR_ACCENT, COLOR_ACCENT_HOVER,
@@ -62,6 +62,7 @@ _STAGE_LABELS = {
     "inpaint": "INPAINT",
     "source": "SUMBER",
     "detector": "DETEKTOR",
+    "workspace": "WORKSPACE",
 }
 
 # Icons per event kind (glyphs covered by Inter/Fira Code fallbacks).
@@ -1702,6 +1703,83 @@ class KERYXWindow(ctk.CTk, TkinterDnD.DnDWrapper):
             pass
         self.set_status('Siap', COLOR_GREEN)
 
+    def _ask_workspace_action(self, input_path, render_only=False):
+        """Ask continue/restart/delete for a saved archive/PDF workspace.
+
+        Returns ``None`` when there is no saved workspace (or the input is not
+        an archive/PDF), ``"cancel"`` when the user closes the dialog, and the
+        chosen workspace action otherwise.
+        """
+        lower = str(input_path or "").lower()
+        if not (
+            lower.endswith(".pdf")
+            or lower.endswith((".zip", ".cbz", ".rar", ".cbr"))
+        ):
+            return None
+        source_lang = config_manager.config.source_language or "English"
+        try:
+            info = workspace.inspect_existing(
+                input_path,
+                target_language="Indonesian",
+                source_language=source_lang,
+            )
+        except Exception as exc:
+            self.append_log(f"[!] Gagal membaca workspace: {exc}\n")
+            return None
+        if not info or not info.get("total"):
+            return None
+
+        total = int(info.get("total") or 0)
+        done = max(0, min(total, int(info.get("completed") or 0)))
+        if render_only:
+            secondary_label = (
+                f"EKSPOR ({done}/{total})"
+                if done >= total
+                else f"LANJUTKAN ({done}/{total})"
+            )
+            choices = [
+                ("RENDER ULANG SEMUA", "restart", "accent"),
+                (secondary_label, "continue", "dark"),
+                ("HAPUS WORKSPACE", "delete", "danger"),
+            ]
+            message = (
+                f"Workspace input ini ditemukan.\n\n"
+                f"Halaman valid: {done}/{total}.\n\n"
+                "Render ulang semua = abaikan progres lama dan render dari "
+                "awal (tetap memakai cache terjemahan, 0 API).\n"
+                "Lanjutkan sisa = hanya render halaman yang belum valid.\n"
+                "Hapus workspace = buang progres tanpa render/ekspor."
+            )
+        else:
+            primary_label = (
+                f"EKSPOR ({done}/{total})"
+                if done >= total
+                else f"LANJUTKAN ({done}/{total})"
+            )
+            choices = [
+                (primary_label, "continue", "accent"),
+                ("MULAI ULANG", "restart", "dark"),
+                ("HAPUS WORKSPACE", "delete", "danger"),
+            ]
+            message = (
+                f"Workspace input ini ditemukan.\n\n"
+                f"Halaman valid: {done}/{total}.\n"
+                f"Sisa {max(0, total - done)} halaman akan diproses.\n\n"
+                "Lanjutkan = pakai halaman yang sudah valid (hemat waktu/API).\n"
+                "Mulai ulang = hapus progres dan proses dari awal.\n"
+                "Hapus workspace = buang progres tanpa menerjemahkan."
+            )
+        action = choose(
+            self,
+            "Lanjutkan pekerjaan?",
+            message,
+            choices,
+            kind="question",
+        )
+        if action is None:
+            return "cancel"
+        return action
+
     def start_translation(self):
         if self.translating:
             self.cancel_translation()
@@ -1734,6 +1812,13 @@ class KERYXWindow(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.open_debug_filter()
                 return
 
+        workspace_action = self._ask_workspace_action(input_path)
+        if workspace_action == "cancel":
+            self.append_log("[i] Dibatalkan.\n")
+            return
+        if workspace_action == "delete":
+            self.append_log("[i] Menghapus workspace tersimpan...\n")
+
         self.translating = True
         self.render_only_running = False
         self._run_started = time.monotonic()
@@ -1753,7 +1838,11 @@ class KERYXWindow(ctk.CTk, TkinterDnD.DnDWrapper):
         except Exception:
             pass
 
-        threading.Thread(target=self.run_translation_task, args=(input_path,), daemon=True).start()
+        threading.Thread(
+            target=self.run_translation_task,
+            args=(input_path, False, workspace_action),
+            daemon=True,
+        ).start()
 
     def start_rerender(self):
         if self.translating:
@@ -1780,6 +1869,15 @@ class KERYXWindow(ctk.CTk, TkinterDnD.DnDWrapper):
             self.append_log("[!] Tunggu model YOLO selesai dimuat.\n")
             return
 
+        workspace_action = self._ask_workspace_action(
+            input_path, render_only=True
+        )
+        if workspace_action == "cancel":
+            self.append_log("[i] Dibatalkan.\n")
+            return
+        if workspace_action == "delete":
+            self.append_log("[i] Menghapus workspace tersimpan...\n")
+
         self.translating = True
         self.render_only_running = True
         self._run_started = time.monotonic()
@@ -1800,7 +1898,9 @@ class KERYXWindow(ctk.CTk, TkinterDnD.DnDWrapper):
             pass
 
         threading.Thread(
-            target=self.run_translation_task, args=(input_path, True), daemon=True
+            target=self.run_translation_task,
+            args=(input_path, True, workspace_action),
+            daemon=True,
         ).start()
 
     def cancel_translation(self):
@@ -1810,8 +1910,32 @@ class KERYXWindow(ctk.CTk, TkinterDnD.DnDWrapper):
         config_manager.config.cancel_translation = True
         self.translate_btn.configure(text="Membatalkan...", fg_color=COLOR_MUTED_BTN, state="disabled", text_color=COLOR_TEXT)
 
-    def run_translation_task(self, input_path, render_only=False):
+    def run_translation_task(
+        self, input_path, render_only=False, workspace_action=None
+    ):
         try:
+            if workspace_action == "delete":
+                ok, message = workspace.delete_for_input(input_path)
+                if ok:
+                    self.append_log(
+                        "[Workspace] Progres tersimpan dihapus. "
+                        "Klik Terjemahkan lagi untuk memulai dari awal.\n"
+                    )
+                elif message == "no workspace":
+                    self.append_log(
+                        "[Workspace] Tidak ada progres tersimpan untuk input ini.\n"
+                    )
+                elif message == "busy":
+                    self.append_log(
+                        "[!] Workspace sedang dipakai proses lain; "
+                        "tidak dihapus.\n"
+                    )
+                else:
+                    self.append_log(
+                        f"[!] Gagal menghapus workspace: {message}\n"
+                    )
+                return
+
             usage_tracker.reset()
             provider = None
             if render_only:
@@ -1839,9 +1963,9 @@ class KERYXWindow(ctk.CTk, TkinterDnD.DnDWrapper):
                 process_folder(input_path, self.yolo_model, provider=provider, target_language=target_lang, source_language=source_lang, render_only=render_only)
             elif os.path.exists(input_path):
                 if input_path.lower().endswith(".pdf"):
-                    process_pdf(input_path, self.yolo_model, provider=provider, target_language=target_lang, source_language=source_lang, render_only=render_only)
+                    process_pdf(input_path, self.yolo_model, provider=provider, target_language=target_lang, source_language=source_lang, render_only=render_only, workspace_action=workspace_action)
                 elif input_path.lower().endswith(('.zip', '.cbz', '.rar', '.cbr')):
-                    process_archive(input_path, self.yolo_model, provider=provider, target_language=target_lang, source_language=source_lang, render_only=render_only)
+                    process_archive(input_path, self.yolo_model, provider=provider, target_language=target_lang, source_language=source_lang, render_only=render_only, workspace_action=workspace_action)
                 elif input_path.lower().endswith(config.SUPPORTED_IMAGE_EXTENSIONS):
                     process_single_image(input_path, self.yolo_model, provider=provider, target_language=target_lang, source_language=source_lang, render_only=render_only)
                 else:

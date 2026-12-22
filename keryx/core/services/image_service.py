@@ -43,6 +43,24 @@ def image2base64(image: Image.Image) -> str:
     return base64.b64encode(buffered.getvalue()).decode("utf-8")
 
 
+def image2jpeg_bytes(image: Image.Image, quality: int = 92) -> bytes:
+    """Encode image as JPEG bytes (q92, 4:4:4) for size-limited APIs."""
+    buffered = io.BytesIO()
+    image.convert("RGB").save(
+        buffered,
+        format="JPEG",
+        quality=int(quality),
+        subsampling=0,
+        optimize=True,
+    )
+    return buffered.getvalue()
+
+
+def image2base64_jpeg(image: Image.Image, quality: int = 92) -> str:
+    """Convert image into Base64 JPEG (q92, 4:4:4) for size-limited APIs."""
+    return base64.b64encode(image2jpeg_bytes(image, quality)).decode("utf-8")
+
+
 def align_memory_buffer(buffer: bytes, offset: int) -> bytes:
     """Aligns buffer memory alignment to avoid performance overhead in C++ wrappers."""
     arr = np.frombuffer(buffer, dtype=np.uint8).copy()

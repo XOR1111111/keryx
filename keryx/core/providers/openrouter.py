@@ -6,7 +6,7 @@ from PIL.Image import Image
 from keryx.core.providers._constants import DEFAULT_HEADERS
 from keryx.core.providers.base import LLMProvider, ProviderError, record_usage_from_response
 from keryx.core.config import REQUEST_TIMEOUT
-from keryx.core.services.image_service import image2base64
+from keryx.core.services.image_service import image2base64_jpeg
 
 class OpenRouterProvider(LLMProvider):
     """
@@ -25,8 +25,8 @@ class OpenRouterProvider(LLMProvider):
         return "OpenRouter"
 
     def translate_image(self, /, image: Image, prompt: str) -> Optional[str]:
-        img_base64 = image2base64(image)
-        data_uri = f"data:image/png;base64,{img_base64}"
+        img_base64 = image2base64_jpeg(image, quality=92)
+        data_uri = f"data:image/jpeg;base64,{img_base64}"
 
         if not self.validate_api_key():
             raise ProviderError

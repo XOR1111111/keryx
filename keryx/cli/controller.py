@@ -22,6 +22,7 @@ from keryx.core.translator import process_single_image, process_pdf, process_fol
 from keryx.core.services.platform_utils import create_shortcut_if_first_run
 from keryx.core.services.usage_tracker import usage_tracker
 from keryx.core.services.api_pool_state import format_duration
+from keryx.core.services import workspace
 from keryx.core.version import APP_VER
 from keryx.cli import ui
 
@@ -53,6 +54,51 @@ def pilih_bahasa():
 
     print(f"\n[+] Target language set to: {target_language}")
     return target_language
+
+
+def _workspace_action_for(input_file, target_language):
+    """Offer resume/restart/delete for an archive/PDF with saved progress.
+
+    Non-interactive sessions auto-continue (the safe default); the saved
+    workspace is only removed after a complete export or explicit choice.
+    """
+    lower = str(input_file or "").lower()
+    if not (
+        lower.endswith(".pdf")
+        or lower.endswith((".zip", ".cbz", ".rar", ".cbr"))
+    ):
+        return None
+    try:
+        info = workspace.inspect_existing(
+            input_file,
+            target_language=target_language,
+            source_language="English",
+        )
+    except Exception:
+        return None
+    if not info or not info.get("total"):
+        return None
+
+    total = int(info.get("total") or 0)
+    done = max(0, min(total, int(info.get("completed") or 0)))
+    print(
+        f"\n[Workspace] Progres tersimpan: {done}/{total} halaman valid."
+    )
+    if not sys.stdin.isatty():
+        print("[Workspace] Mode non-interaktif: melanjutkan otomatis.")
+        return None
+    try:
+        choice = input(
+            "Lanjutkan / Mulai ulang / Hapus workspace [L/r/h] "
+            "(default L): "
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return "cancel"
+    if choice in ("r", "restart", "mulai", "ulang"):
+        return "restart"
+    if choice in ("h", "hapus", "d", "delete"):
+        return "delete"
+    return "continue"
 
 
 # ==========================================
@@ -398,12 +444,18 @@ def run_cli():
                 continue
 
             if os.path.exists(input_file):
+                workspace_action = _workspace_action_for(
+                    input_file, target_language
+                )
+                if workspace_action == "cancel":
+                    print("[i] Dibatalkan.")
+                    continue
                 start_time = time.time()
 
                 if input_file.lower().endswith(".pdf"):
-                    process_pdf(input_file, yolo_model, provider=provider, target_language=target_language)
+                    process_pdf(input_file, yolo_model, provider=provider, target_language=target_language, workspace_action=workspace_action)
                 elif input_file.lower().endswith(('.zip', '.cbz', '.rar', '.cbr')):
-                    process_archive(input_file, yolo_model, provider=provider, target_language=target_language)
+                    process_archive(input_file, yolo_model, provider=provider, target_language=target_language, workspace_action=workspace_action)
                 elif input_file.lower().endswith(config.SUPPORTED_IMAGE_EXTENSIONS):
                     hasil = process_single_image(input_file, yolo_model, provider=provider, target_language=target_language)
                     if hasil:

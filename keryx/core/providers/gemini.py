@@ -4,6 +4,7 @@ from PIL.Image import Image
 
 from keryx.core.providers.base import LLMProvider, ProviderError
 from keryx.core.config import REQUEST_TIMEOUT
+from keryx.core.services.image_service import image2jpeg_bytes
 from keryx.core.services.usage_tracker import usage_tracker
 
 try:
@@ -51,6 +52,10 @@ class GeminiProvider(LLMProvider):
 
 
         if types is not None:
+            image_part = types.Part.from_bytes(
+                data=image2jpeg_bytes(image, quality=92),
+                mime_type="image/jpeg",
+            )
             retries = 2
             while retries > 0:
                 if retries == 2:
@@ -71,7 +76,7 @@ class GeminiProvider(LLMProvider):
                     )
                     response = client.models.generate_content(
                         model=self.model_name,
-                        contents=[image, prompt],
+                        contents=[image_part, prompt],
                         config=used_config
                     )
                     print(

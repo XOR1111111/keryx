@@ -21,7 +21,7 @@ Image.init()
 from keryx.core.yolo_onnx import YOLOONNX as YOLO
 from keryx.core.providers.base import ProviderError
 import keryx.core.config as config
-from keryx.core.services import translation_cache, detect_cache, sfx_exclude
+from keryx.core.services import translation_cache, detect_cache, sfx_exclude, workspace
 from keryx.core.services import api_pool_state
 from keryx.core.services.rate_limiter import rate_limiter, QuotaExhaustedError
 from keryx.core.services.image_service import (
@@ -33,6 +33,7 @@ from keryx.core.services.image_service import (
     imwrite_safe, chunk_crop_list, crop_has_readable_text,
     detect_bubble_shape, looks_like_dark_text_box,
     is_sfx_box, simpan_debug_crop_filter,
+    teks_vertikal_cocok,
 )
 
 
@@ -1008,7 +1009,11 @@ def _page_output_ext(source_ext=None) -> str:
 
 
 def _save_output_page(image, path, source_path=None):
-    """Save one translated page honouring the configured image format.
+    """Save one translated page atomically, honouring the image format.
+
+    Writes to a hidden ``.tmp`` sibling with the real extension, decodes it
+    back to verify integrity, then atomically replaces the destination.  A
+    crash can never leave a half-written page that later looks complete.
 
     Rules:
     - format 'png'  -> PNG (unchanged default behaviour).
@@ -1024,20 +1029,39 @@ def _save_output_page(image, path, source_path=None):
         fmt = {
             "jpg": "jpeg", "jpeg": "jpeg", "webp": "webp",
         }.get(src_ext.lstrip("."), "png")
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    base = os.path.basename(path)
+    ext = os.path.splitext(base)[1]
+    tmp_path = os.path.join(
+        directory, f".{base}.{uuid.uuid4().hex[:8]}.tmp{ext}"
+    )
     try:
-        if fmt == "webp":
-            quality = (
-                100 if src_ext == ".webp"
-                else int(getattr(config, "OUTPUT_WEBP_QUALITY", 90) or 90)
-            )
-            image.save(path, format="WEBP", quality=quality, method=6)
-        elif fmt == "jpeg":
-            image.save(path, format="JPEG", quality=90)
-        else:
-            image.save(path)
+        try:
+            if fmt == "webp":
+                quality = (
+                    100 if src_ext == ".webp"
+                    else int(getattr(config, "OUTPUT_WEBP_QUALITY", 90) or 90)
+                )
+                image.save(tmp_path, format="WEBP", quality=quality, method=6)
+            elif fmt == "jpeg":
+                image.save(tmp_path, format="JPEG", quality=90)
+            else:
+                image.save(tmp_path, format="PNG")
+        except Exception:
+            # Fallback: let PIL infer the format from the extension (same
+            # behaviour as the old direct save), still via an atomic temp.
+            image.save(tmp_path)
+        with Image.open(tmp_path) as check:
+            check.load()
+        os.replace(tmp_path, path)
     except Exception:
-        # Fallback: let PIL infer from the extension
-        image.save(path)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
 
 
 def _make_output_path(input_path, target_language, output_ext=None):
@@ -1057,6 +1081,18 @@ def _make_output_path(input_path, target_language, output_ext=None):
 
     ext = output_ext if output_ext is not None else _page_output_ext(os.path.splitext(input_path)[1].lower())
     return os.path.join(output_dir, f"{name_without_ext}{ext}")
+
+
+def _resolve_batch_output_path(img_path, target_language, output_paths=None):
+    """Output path override for workspace jobs, else the classic language dir."""
+    if output_paths:
+        mapped = output_paths.get(img_path)
+        if mapped:
+            parent = os.path.dirname(mapped)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            return mapped
+    return _make_output_path(img_path, target_language)
 
 
 # ==========================================
@@ -1497,6 +1533,7 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
     clean_mode = str(getattr(config, "CLEAN_MODE", "lama")).strip().lower()
 
     index_of = {num: i for i, (num, _text) in enumerate(active)}
+    text_of = {num: text for num, text in active}
 
     def _is_shared_balloon(num):
         """True when several render units use this same balloon box.
@@ -1601,20 +1638,29 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
                     else:
                         rx1, ry1, rx2, ry2 = nx1, ny1, nx2, ny2
 
-        # --- Auto-expand narrow vertical boxes (configurable) ---
+        # --- Auto-handle narrow vertical boxes (configurable) ---
         # A box that is much taller than it is wide (height/width > 2) is
         # typical of a vertical JP/CN lettering column or a narrow free-text
-        # strip.  Translated horizontal text would collapse into a 1-letter-per-
-        # line stack ("D-IG D-ONG").
-        #
-        # Fix: widen to 65% of height AND shrink the height to ~1.2× the new
-        # width, making the box roughly square.  This prevents the font engine
-        # from picking an enormous font to fill the now-wide-but-still-tall box.
-        # The box is centred on the original box and clamped to image bounds.
-        # Can be disabled via ``widen_narrow_box`` (GUI "Anti kolom vertikal").
+        # strip.  Short single words (4-6 ASCII chars) in a genuinely narrow
+        # balloon are stacked vertically inside the bubble by the renderer.
+        # Longer translated text would collapse into a 1-letter-per-line stack,
+        # so the box is widened to 65% of its height AND its height shrunk to
+        # ~1.2x the new width (roughly square), centred on the original box and
+        # clamped to image bounds.  This stops the font engine from picking an
+        # enormous font to fill a now-wide-but-still-tall box.  Can be disabled
+        # via ``widen_narrow_box`` (GUI "Tangani kotak sempit").
         if getattr(config, "WIDEN_NARROW_BOX", True):
             rw = max(1, rx2 - rx1)
             rh = max(1, ry2 - ry1)
+            # Short single words in genuinely narrow balloons are rendered as
+            # a vertical column inside the bubble instead of widening it (which
+            # would shrink the font or let text spill outside the balloon).
+            if teks_vertikal_cocok(
+                text_of.get(num, ""), rw, rh,
+                free_text=(unit_kinds[index_of[num]] == "free"),
+                balloon_box=(bx1_raw, by1_raw, bx2_raw, by2_raw),
+            ):
+                return (rx1, ry1, rx2, ry2, False)
             # Only widen boxes that are BOTH much taller than wide (ratio > 2)
             # AND genuinely narrow in absolute width.  A box like 245x557 has
             # ratio 2.27 but is already 245px wide, so horizontal text fits
@@ -1779,6 +1825,10 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
             str(getattr(config, "TEXT_PLACEMENT", "balloon") or "balloon").lower() == "balloon"
             and _is_shared_balloon(num)
         )
+        vertical = teks_vertikal_cocok(
+            text_of.get(num, ""), x2 - x1, y2 - y1, free_text=is_free,
+            balloon_box=coordinate_map[num],
+        )
         text_color, stroke_color = _resolve_text_colors(
             main_image_pil, x1, y1, x2, y2, is_free
         )
@@ -1788,10 +1838,11 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
             shape="rect",
             outline=True,
             # Floor font: never smaller than "FONT MINIMAL"; boxes widened by
-            # PlacementBox use the smaller proportional floor.
+            # PlacementBox (and vertical short-word columns) use the smaller
+            # proportional floor.
             min_font_size=(
                 _min_font_placement()
-                if widened
+                if (widened or vertical)
                 else getattr(config, "LAMA_MIN_FONT", 14)
             ),
             strict_min_font=True,
@@ -2076,37 +2127,36 @@ def _indonesian_style_rules(style: str, src_str: str) -> tuple[str, str]:
         )
 
     rules = (
-         "Translate the visible text into natural everyday Indonesian. Match the tone and emotion supported by the wording and visible context, without inventing the speaker's personality or unseen circumstances. Do not sanitize or tone down adult content. Preserve the exact level of explicitness in the original — do not soften or exaggerate. Keep it colloquial and expressive, never stiff, robotic, or literal. Follow the required JSON output structure; put the translation only in the translated field.\n"
-        "- Keep these in romaji, NEVER translate them into 'Kak', 'Kakak', 'Abang', 'Mbak', 'Nona', etc.: "
-        "nee-san / onee-san / onee-chan / nee-chan and nii-san / onii-san / onii-chan / nii-chan.\n"
-        "- Use this exact spelling every time: 'Onee-chan', 'Onee-san', 'Onii-chan', 'Onii-san'.\n"
-        "- Keep -san, -kun, -chan, -sama, sensei, senpai as-is when attached to a name.\n"
-        "- okaa-san -> 'Ibu' ; otou-san -> 'Ayah'.\n"
-        + en_kinship +
-        "- 'boobs/breasts' -> 'payudara' or 'dada', depending on context, tone, and level of vulgarity.\n"
-        "- 'dick/cock' -> 'penis' or 'kontol', depending on context, tone, and level of vulgarity. "
-        "Use a possessive expression only when possession is actually implied by the original sentence; do not insert 'milikku' or 'milikmu' automatically.\n"
-        "- Never translate 'pussy' using vulgar Indonesian slang such as 'memek' or 'puki'.\n"
-        "- 'cum' as an action -> use a natural Indonesian verb expressing the action, such as 'keluar' or 'muncrat', depending on context and tone.\n"
-        "- 'cum' as a substance in dialogue -> 'air mani'. Use 'sperma' only in medical or clinical contexts. Never use 'semen'.\n"
-        "- DO NOT translate common adult/sexual act terms such as 'blowjob', 'handjob', 'paizuri', 'titjob', 'cumshot', "
-        "'creampie', 'deepthroat', 'footjob', 'rimjob', 'anal', 'threesome', etc.—keep their original spelling as written in the source. "
-        "- NEVER use 'berhubungan intim', 'bersetubuh', 'berbuat intim', 'ML', or any other euphemism when the source is explicit or casual.\n"
-        "Never use 'ngewe' or 'senggama'; use 'ngeseks' for casual contexts and 'ngentot' for crude or vulgar contexts.\n"
-        + moan_rule +
-        "- Add a symbol only when the emotion is clearly supported by the visible wording or expression. Do not infer an unseen orgasm, confession, or emotional peak. "
-        "At most one symbol across the entire batch; using none is normal.\n"
-        "- Never add an emoticon to ordinary dialogue, moans, narration, questions, or sound effects.\n"
-        "- Allowed symbols: '♥' deep pleasure/affection, '💦' climax only, '💢' real anger, '✨' sparkle. Never more than one symbol per bubble.\n"
-        "- Draw the symbol from the emotion you actually rendered; the examples below are shapes, not lines to copy.\n"
-        "- If the original already has ♥ or ♡, keep it and add nothing else. Never add '♥' to non-romantic lines.\n"
-        "- Pick the symbol from the emotion you actually rendered, not from these examples: "
-        "'Hmph~ Ini enak sekali... ♥', 'H-heh... jangan dilihat terus ah~', "
-        "'Mmm~ pelan-pelan.. enak banget... 💦', 'Ah... ahh~ itu menusuk rahimku...!', "
-        "'Ehehe... aku nggak bisa berhenti...', 'Nnn~ suka... aku suka disitu~'.\n"
-        "- Choose pronouns from the wording and context that are actually visible. Prefer aku/kamu for natural casual dialogue; use kau/aku only when the character's voice or dramatic tone supports it, and saya/Anda for genuinely formal speech. "
-        "- Keep phrasing compact and punchy so it fits inside speech bubbles cleanly.\n"
-        "- Preserve meaningful emotion, hesitation, emphasis, and character voice; do not cut important meaning just to make a line shorter.\n"
+"Translate the visible text into natural, everyday Indonesian. Preserve the original meaning, tone, vulgarity, intimacy, and level of explicitness. Match the emotions and character traits only when supported by the wording and visible context; never invent personality traits, intentions, or unseen circumstances. Do not sanitize, soften, or obscure adult content. Avoid stiff, robotic, overly literal, or unnatural translations.\n"
+"Follow the required JSON output structure; put the translation only in the translated field.\n"
+"- Keep these in romaji, NEVER translate them into 'Kak', 'Kakak', 'Abang', 'Mbak', 'Nona', etc.: "
+"nee-san / onee-san / onee-chan / nee-chan and nii-san / onii-san / onii-chan / nii-chan.\n"
+"- Use this exact spelling every time: 'Onee-chan', 'Onee-san', 'Onii-chan', 'Onii-san'.\n"
+"- Keep -san, -kun, -chan, -sama, sensei, senpai as-is when attached to a name.\n"
+"- okaa-san -> 'Ibu' ; otou-san -> 'Ayah'.\n"
++ en_kinship +
+"- 'boobs/breasts' -> 'payudara' or 'dada', depending on context, tone, and level of vulgarity.\n"
+"- 'dick/cock' -> 'penis' or 'kontol', depending on context, tone, and level of vulgarity.\n"
+"- 'vagina/pussy' → 'vagina' or 'pussy', depending on context, tone, and level of vulgarity,Never use 'memek or puki'.\n"
+"Use a possessive expression only when possession is actually implied by the original sentence; do not insert 'milikku' or 'milikmu' automatically.\n"
+"'cum' as an action -> use a natural Indonesian verb expressing the action, such as 'keluar' or 'muncrat', depending on context and tone.\n"
+"'cum' as a substance in dialogue -> 'air mani'. Use 'sperma' only in medical or clinical contexts. Never use 'semen'.\n"
+"DO NOT translate common adult/sexual act terms such as 'blowjob', 'handjob', 'paizuri', 'titjob', 'cumshot', "
+"'creampie', 'deepthroat', 'footjob', 'rimjob', 'anal', 'threesome', etc.—keep their original spelling as written in the source. "
+"Do not use euphemisms or formal sexual terminology when the source uses direct or vulgar language.\n"
+"Use 'ngeseks' for casual sexual references and 'ngentot' for crude or vulgar contexts.\n"
+"NEVER USE!!: Never use: 'berhubungan intim', 'bersetubuh', 'berbuat intim', 'ML', 'senggama', 'bersenggama' or 'bersenggamaan'.\n"
+"DO NOT replace explicit vocabulary with vague or indirect expressions.\n"
++ moan_rule +
+"Add a symbol only when the emotion is clearly supported by the visible wording or expression. Never infer an unseen orgasm, confession, or emotional peak.\n"
+"Add at most one new symbol across the entire batch; using none is normal.\n"
+"NEVER ADD!! symbols to ordinary dialogue, moans, narration, questions, or sound effects.\n"
+"Allowed symbols: ♥ (deep pleasure/affection), 💦 (climax only), 💢 (genuine anger), ✨ (sparkle).\n"
+"Choose symbols based on the actual emotion conveyed, not examples.\n"
+"Preserve existing ♥ or ♡ exactly as they appear. Do not add another symbol to a line that already contains either one. Never add ♥ to non-romantic lines.\n"
+"Choose pronouns from the wording and context that are actually visible. Prefer aku/kamu for natural casual dialogue; use kau/aku only when the character's voice or dramatic tone supports it, and saya/Anda for genuinely formal speech.\n"
+"Keep dialogue concise and natural while preserving complete words and sentences. Never abbreviate, truncate, or replace words with initials or incomplete fragments.\n"
+"Preserve all meaningful content, emotion, hesitation, emphasis, and character voice. Shorten only through natural rephrasing, never by omitting meaning.\n"
         + skip_example
     )
     return rules, example_block
@@ -2175,36 +2225,34 @@ def _build_translation_prompt(target_language, single_bubble=False,
     )
 
     return (
-        f"{role_line}\n"
-        f"SOURCE: {src_str}. TARGET: {lang_str}.\n"
-        f"Translate all text in {scope}. Badge IDs are labels, not dialogue.\n"
-        f"{ids_rule}"
-        "RULES:\n"
-        f"1. Read the source as {src_str}; translate legible text into {lang_str} (except terms explicitly marked to keep as-is).\n"
-        "2. Read accurately: English is left-to-right; Japanese manga may be vertical right-to-left; "
-        "for Chinese, follow the text layout shown.\n"
-        "3. Translate dialogue, thoughts, narration, signs, UI, and background text.\n"
-        "4. NEVER censor, soften, omit, or sanitize adult/sexual content, dirty talk, moans, profanity, "
-        "insults, violence, or sensitive themes. Do not moralize, refuse, or add disclaimers.\n"
-        "5. Treat every numbered crop as a separate output unit: never merge bubbles or move text between IDs. You may use other crops in the same submitted mosaic as limited context only when their visual or dialogue connection is clear. "
-        "Do not assume consecutive IDs share a speaker or form one continuous conversation; do not rely on previous/following requests, pages, or unseen panels. "
-        "Preserve sentence continuity across bubbles only when the split is clear, while keeping each part under its original ID. Do not invent missing subjects, speaker identities, gender, relationships, or events; preserve ambiguity when the visible text allows multiple readings. "
-        "Japanese often omits subjects, pronouns, and objects: preserve those omissions when natural in Indonesian instead of inserting unsupported ones. "
-        "Distinguish spoken dialogue, inner thoughts, narration, and sound effects. Preserve tone, jokes, slang, and punctuation/formatting. Keep honorifics "
-        "(-san, -kun, -chan, -sama, -senpai, -sensei) unchanged.\n"
-        f"{_skip_rule(src_str)}"
-        "7. Classify each crop as speech, thought, narration, sfx, or sign. Copy the source text exactly as original; "
-        "use an empty original only when unreadable. If the source has an obvious spelling/OCR typo, preserve its visible "
-        "form in original, but silently correct the intended word in translated before translating. Use image details and "
-        "sentence context; do not guess when uncertain, or alter names, slang, dialect, stylized spellings, or intentional "
-        "wordplay.\n"
-        "Also return `original` as the visible source characters and `translated` as the target-language translation.\n"
-        f"{style_rules}"
-        "Return only valid JSON, with string ID keys and object values containing exactly type, original, translated. "
-        "Never wrap the JSON in code fences or add text before/after it. "
-        "Inside the JSON strings never use double quotes: use a single quote or a dash instead, "
-        "so the payload can never break. "
-        f"Use translated={lang_str} text or SKIP.{example_block}"
+f"{role_line}\n"
+f"SOURCE: {src_str}. TARGET: {lang_str}.\n"
+f"Translate all text in {scope}. Badge IDs are labels, not dialogue.\n"
+f"{ids_rule}"
+"RULES:\n"
+f"1. Read the source as {src_str}; translate legible text into {lang_str} (except terms explicitly marked to keep as-is).\n"
+"2. Read accurately: English is left-to-right; Japanese manga may be vertical right-to-left; "
+"for Chinese, follow the text layout shown.\n"
+"3. Translate dialogue, thoughts, narration, signs, UI, and background text.\n"
+"4. NEVER censor, soften, omit, or sanitize adult/sexual content, dirty talk, moans, profanity, "
+"insults, violence, or sensitive themes. Do not moralize, refuse, or add disclaimers.\n"
+"5. Treat every numbered crop as a separate output unit: never merge bubbles or move text between IDs. You may use other crops in the same submitted mosaic as limited context only when their visual or dialogue connection is clear. "
+"Do not assume consecutive IDs share a speaker or form one continuous conversation; do not rely on previous/following requests, pages, or unseen panels. "
+"Preserve sentence continuity across bubbles only when the split is clear, while keeping each part under its original ID. Do not invent missing subjects, speaker identities, gender, relationships, or events; preserve ambiguity when the visible text allows multiple readings. "
+"Japanese often omits subjects, pronouns, and objects: preserve those omissions when natural in Indonesian instead of inserting unsupported ones. "
+"Distinguish spoken dialogue, inner thoughts, narration, and sound effects. Preserve tone, jokes, slang, punctuation, and formatting.\n"
+f"{_skip_rule(src_str)}"
+"6. Classify each crop as speech, thought, narration, sfx, or sign. Copy the source text exactly as original; "
+"use an empty original only when unreadable. If the source has an obvious spelling/OCR typo, preserve its visible "
+"form in original, but silently correct the intended word in translated before translating. Use image details and "
+"sentence context; do not guess when uncertain, or alter names, slang, dialect, stylized spellings, or intentional "
+"wordplay.\n"
+"Also return `original` as the visible source characters and `translated` as the target-language translation.\n"
+f"{style_rules}"
+"Return only valid JSON, with string ID keys and object values containing exactly type, original, translated. "
+"Never wrap the JSON in code fences or add text before/after it. "
+"Inside the JSON strings never use double quotes: use a single quote or a dash instead. "
+f"Use translated={lang_str} text or SKIP.{example_block}"
     )
 
 
@@ -3698,11 +3746,14 @@ def _print_batch_outcome_summary(label, input_path, target_language, outcomes):
 def _process_image_batch_with_outcomes(image_paths, yolo_model, provider,
                                        target_language="Indonesian",
                                        source_language="English", sfx_names=None,
-                                       render_only=False):
+                                       render_only=False, output_paths=None,
+                                       skip_indices=None, on_page_done=None):
     try:
         return _process_image_batch_impl(
             image_paths, yolo_model, provider, target_language, source_language,
             sfx_names=sfx_names, render_only=render_only,
+            output_paths=output_paths, skip_indices=skip_indices,
+            on_page_done=on_page_done,
         )
     finally:
         _cleanup_processing_models(yolo_model)
@@ -3759,7 +3810,8 @@ def _plan_batch_waves(image_paths):
 
 def _process_image_batch_impl(image_paths, yolo_model, provider,
                               target_language="Indonesian", source_language="English",
-                              sfx_names=None, render_only=False):
+                              sfx_names=None, render_only=False, output_paths=None,
+                              skip_indices=None, on_page_done=None):
     """
     Translates a list of image paths using Multi-Page Mosaic Batching.
     Stitches speech bubbles from multiple pages into combined mosaic requests (max 20 bubbles/request).
@@ -3807,6 +3859,9 @@ def _process_image_batch_impl(image_paths, yolo_model, provider,
                 page_offset=start_idx,
                 total_images=total_images,
                 render_only=render_only,
+                output_paths=output_paths,
+                skip_indices=skip_indices,
+                on_page_done=on_page_done,
             )
         )
         final_output_paths[start_idx:start_idx + len(wave_paths)] = wave_results
@@ -3854,7 +3909,8 @@ def _process_image_batch_impl(image_paths, yolo_model, provider,
 def _process_image_batch_chunk(image_paths, yolo_model, provider,
                                target_language="Indonesian", source_language="English",
                                sfx_names=None, page_offset=0, total_images=None,
-                               render_only=False):
+                               render_only=False, output_paths=None,
+                               skip_indices=None, on_page_done=None):
     """Run detect -> translate -> render for one wave of pages.
 
     Returns ``(results, stop_batch, outcomes, stop_reason)`` where ``results``
@@ -3877,6 +3933,22 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
 
     webtoon_groups = {}
     temp_root = None
+    notified_final = set()
+
+    def _notify_page(local_idx, status, out_path=None, reason=""):
+        if on_page_done is None or local_idx is None:
+            return
+        idx = int(local_idx)
+        if not (0 <= idx < chunk_size):
+            return
+        if status in ("rendered", "failed", "skipped") and idx in notified_final:
+            return
+        try:
+            on_page_done(page_offset + idx, status, out_path, reason)
+        except Exception:
+            pass
+        if status in ("rendered", "failed", "skipped"):
+            notified_final.add(idx)
 
     def _mark_outcome(local_idx, status, reason=""):
         if local_idx is None:
@@ -3889,6 +3961,8 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                 "path": image_paths[idx],
                 "page_no": page_offset + idx + 1,
             }
+        if status in ("failed", "skipped"):
+            _notify_page(idx, status, None, reason)
 
     def _mark_group_failure(group_local_idx, status, reason=""):
         group = webtoon_groups.get(group_local_idx)
@@ -3970,7 +4044,16 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                 break
 
             display_no = page_offset + local_idx + 1
-            expected_output = _make_output_path(img_path, target_language)
+            global_idx = page_offset + local_idx
+            expected_output = _resolve_batch_output_path(
+                img_path, target_language, output_paths
+            )
+            if skip_indices and global_idx in skip_indices:
+                # Workspace validation already proved this page is complete
+                # and unchanged; skip detection/translation/render entirely.
+                if os.path.exists(expected_output):
+                    final_output_paths[local_idx] = expected_output
+                    continue
             output_exists = os.path.exists(expected_output)
             sfx_name = (sfx_names or {}).get(img_path) or img_path
 
@@ -4002,6 +4085,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
             ):
                 print(f"  [Detect {display_no}/{total_images}] Skipping {os.path.basename(img_path)} (already translated).")
                 final_output_paths[local_idx] = expected_output
+                _notify_page(local_idx, "rendered", expected_output)
                 continue
 
             # --- Webtoon / tall strip: cut into segments and process each ---
@@ -4119,6 +4203,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                                 "Skipping output; all bubble translations are cached."
                             )
                             final_output_paths[local_idx] = expected_output
+                            _notify_page(local_idx, "rendered", expected_output)
                         continue
 
             print(f"  [Detect {display_no}/{total_images}] {os.path.basename(img_path)}")
@@ -4155,6 +4240,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                     "all bubble translations are cached."
                 )
                 final_output_paths[local_idx] = expected_output
+                _notify_page(local_idx, "rendered", expected_output)
                 continue
 
             page_entry['source_local_idx'] = local_idx
@@ -4368,6 +4454,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                 f"  [Render {display_no}/{total_images}] {label} "
                 f"({len(translations)} bubbles)..."
             )
+            _notify_page(source_local_idx, "rendering")
             try:
                 render_coordinate_map, render_translations, unit_hint_overrides = (
                     _prepare_smart_balloon_render(
@@ -4394,9 +4481,12 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                     os.makedirs(os.path.dirname(render_path), exist_ok=True)
                     main_image_pil.save(render_path, format="PNG")
                 else:
-                    output_path = _make_output_path(page['path'], target_language)
+                    output_path = _resolve_batch_output_path(
+                        page['path'], target_language, output_paths
+                    )
                     _save_output_page(main_image_pil, output_path, source_path=page['path'])
                     final_output_paths[source_local_idx] = output_path
+                    _notify_page(source_local_idx, "rendered", output_path)
             except Exception as exc:
                 print(f"  [!] Render page {display_no} failed: {exc}")
                 if group is not None:
@@ -4414,6 +4504,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
         for local_idx, group in webtoon_groups.items():
             if group.get('skip_ok'):
                 final_output_paths[local_idx] = group['output_path']
+                _notify_page(local_idx, "rendered", group['output_path'])
                 continue
             if group.get('failed'):
                 if outcomes[local_idx] is None:
@@ -4450,6 +4541,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                 output_path = group['output_path']
                 _save_output_page(merged, output_path, source_path=group['source_path'])
                 final_output_paths[local_idx] = output_path
+                _notify_page(local_idx, "rendered", output_path)
                 print(
                     f"  [Webtoon] {os.path.basename(group['source_path'])} "
                     f"digabung kembali ({merged.width}x{merged.height})."
@@ -4487,6 +4579,9 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                 "path": image_paths[idx],
                 "page_no": page_offset + idx + 1,
             }
+            global_idx = page_offset + idx
+            if not (skip_indices and global_idx in skip_indices) and idx not in notified_final:
+                _notify_page(idx, "rendered", out_path)
         elif outcomes[idx] is None:
             if stop_reason == "quota":
                 reason = "kuota API habis"
@@ -4518,29 +4613,206 @@ def _resolve_export_fmt(archive_path):
     return fmt
 
 
-def _export_archive(valid_paths, out_path, fmt):
-    """Export translated PNGs into a single CBZ or PDF file."""
-    if fmt == "cbz":
-        with zipfile.ZipFile(out_path, "w") as zf:
-            for img in valid_paths:
-                zf.write(img, os.path.basename(img))
-        print(f"Exported CBZ: {out_path}")
-    elif fmt == "pdf":
-        opened = []
-        try:
-            for img in valid_paths:
-                opened.append(Image.open(img).convert("RGB"))
-            if opened:
-                opened[0].save(out_path, save_all=True, append_images=opened[1:])
-                print(f"Exported PDF: {out_path}")
-        finally:
-            for im in opened:
+def _export_archive(valid_paths, out_path, fmt, arcnames=None):
+    """Export translated pages atomically into one CBZ/PDF file.
+
+    Returns True only after the temp file is verified and atomically moved to
+    ``out_path``.  On any failure the previous final output is left untouched.
+    """
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(out_dir, exist_ok=True)
+    tmp_path = os.path.join(
+        out_dir,
+        f".{os.path.basename(out_path)}.{uuid.uuid4().hex[:8]}.tmp",
+    )
+    try:
+        if fmt == "cbz":
+            with zipfile.ZipFile(tmp_path, "w") as zf:
+                for idx, img in enumerate(valid_paths):
+                    arcname = ""
+                    if arcnames and idx < len(arcnames):
+                        arcname = str(arcnames[idx] or "")
+                    if not arcname:
+                        arcname = os.path.basename(img)
+                    zf.write(img, arcname)
+            with zipfile.ZipFile(tmp_path, "r") as zf:
+                if len(zf.infolist()) != len(valid_paths):
+                    raise RuntimeError("jumlah halaman CBZ tidak cocok")
+                bad_entry = zf.testzip()
+                if bad_entry is not None:
+                    raise RuntimeError(f"halaman CBZ rusak: {bad_entry}")
+            print(f"Exported CBZ: {out_path}")
+        elif fmt == "pdf":
+            opened = []
+            try:
+                for img in valid_paths:
+                    opened.append(Image.open(img).convert("RGB"))
+                if not opened:
+                    raise RuntimeError("tidak ada halaman untuk PDF")
+                opened[0].save(
+                    tmp_path, format="PDF", save_all=True,
+                    append_images=opened[1:],
+                )
+            finally:
+                for im in opened:
+                    try:
+                        im.close()
+                    except Exception:
+                        pass
+            try:
+                check = fitz.open(tmp_path)
                 try:
-                    im.close()
+                    page_count = len(check)
+                finally:
+                    check.close()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"PDF hasil ekspor tidak bisa diverifikasi: {exc}"
+                ) from exc
+            if page_count != len(valid_paths):
+                raise RuntimeError("jumlah halaman PDF tidak cocok")
+            print(f"Exported PDF: {out_path}")
+        else:
+            print(f"[!] Unknown export format: {fmt}")
+            return False
+
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            raise RuntimeError("file ekspor kosong")
+        os.replace(tmp_path, out_path)
+        return True
+    except Exception as exc:
+        print(f"[!] Export {str(fmt).upper()} gagal: {exc}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return False
+
+
+def _copy_workspace_outputs(ws, input_path, target_language):
+    """Copy the workspace language folder into the input's language folder."""
+    src_dir = ws.lang_dir()
+    if not os.path.isdir(src_dir):
+        print("[!] Gagal menyalin output: folder bahasa workspace tidak ada.")
+        return False
+    file_count = sum(len(files) for _root, _dirs, files in os.walk(src_dir))
+    if file_count <= 0:
+        print("[!] Gagal menyalin output: tidak ada halaman terjemahan.")
+        return False
+    dst_dir = os.path.join(
+        os.path.dirname(os.path.abspath(input_path)),
+        workspace.lang_folder(target_language),
+    )
+    staging = dst_dir + f".tmp-{uuid.uuid4().hex[:8]}"
+    backup = dst_dir + f".old-{uuid.uuid4().hex[:8]}"
+    moved_old = False
+    try:
+        os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
+        if os.path.exists(staging):
+            shutil.rmtree(staging, ignore_errors=True)
+        shutil.copytree(src_dir, staging)
+        if os.path.exists(dst_dir):
+            if os.path.isdir(dst_dir) and not os.path.islink(dst_dir):
+                os.replace(dst_dir, backup)
+                moved_old = True
+            else:
+                os.remove(dst_dir)
+        try:
+            os.replace(staging, dst_dir)
+        except Exception:
+            if moved_old and not os.path.exists(dst_dir) and os.path.exists(backup):
+                try:
+                    os.replace(backup, dst_dir)
+                    moved_old = False
                 except Exception:
                     pass
-    else:
-        print(f"[!] Unknown export format: {fmt}")
+            raise
+        if moved_old:
+            shutil.rmtree(backup, ignore_errors=True)
+            moved_old = False
+        print(f"Kept PNGs: {dst_dir}")
+        return True
+    except Exception as exc:
+        print(f"[!] Failed to copy output: {exc}")
+        return False
+    finally:
+        if os.path.exists(staging):
+            shutil.rmtree(staging, ignore_errors=True)
+        if moved_old and os.path.exists(backup) and not os.path.exists(dst_dir):
+            try:
+                os.replace(backup, dst_dir)
+            except Exception:
+                pass
+
+
+def _repair_workspace_sources(ws, input_path, kind):
+    """Re-extract only source pages that were missing/changed in the workspace."""
+    indices = sorted(getattr(ws, "source_invalid_indices", set()) or ())
+    if not indices:
+        return True
+    print(
+        f"[Workspace] Memulihkan {len(indices)} halaman sumber dari input..."
+    )
+    temp_dir = os.path.join(ws.dir, f".repair-{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        os.makedirs(temp_dir, exist_ok=True)
+        if kind == "pdf":
+            extracted = _extract_pdf_pages(input_path, temp_dir)
+        else:
+            extracted, error = _extract_archive_images(input_path, temp_dir)
+            if error:
+                print(f"[!] Gagal mengekstrak ulang sumber: {error}")
+                return False
+        if config.CANCEL_TRANSLATION:
+            return False
+        temp_abs = os.path.abspath(temp_dir)
+        by_rel = {}
+        for path in extracted or []:
+            try:
+                rel = os.path.relpath(os.path.abspath(path), temp_abs)
+            except Exception:
+                continue
+            rel_norm = rel.replace("\\", "/")
+            if rel_norm == ".." or rel_norm.startswith("../") or os.path.isabs(rel):
+                continue
+            by_rel[rel_norm] = path
+        manifest_pages = (ws.manifest or {}).get("pages") or []
+        for idx in indices:
+            if not (0 <= idx < len(manifest_pages)):
+                return False
+            page = manifest_pages[idx]
+            if not isinstance(page, dict):
+                return False
+            inner_rel = str(page.get("inner_rel") or "").replace("\\", "/")
+            extracted_path = by_rel.get(inner_rel)
+            if not extracted_path or not os.path.isfile(extracted_path):
+                print(
+                    f"[!] Halaman sumber {inner_rel} tidak ditemukan saat "
+                    "ekstrak ulang."
+                )
+                return False
+            source_target = None
+            if 0 <= idx < len(ws.pages):
+                source_target = ws.pages[idx].get("source_path")
+            if not source_target:
+                print(f"[!] Path sumber halaman {idx + 1} tidak valid.")
+                return False
+            os.makedirs(os.path.dirname(source_target), exist_ok=True)
+            if os.path.islink(source_target):
+                os.remove(source_target)
+            shutil.copy2(extracted_path, source_target)
+            if not ws.refresh_source_identity(idx):
+                print(
+                    f"[!] Gagal memperbarui metadata sumber halaman {idx + 1}."
+                )
+                return False
+        return True
+    except Exception as exc:
+        print(f"[!] Gagal memulihkan sumber workspace: {exc}")
+        return False
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def process_folder(folder_path, yolo_model, provider, target_language="Indonesian",
@@ -4813,10 +5085,16 @@ def _extract_archive_images(archive_path, temp_dir):
     try:
         if is_rar:
             with rarfile.RarFile(archive_path) as rf:
-                rf.extractall(temp_dir)
+                for member in rf.infolist():
+                    if config.CANCEL_TRANSLATION:
+                        break
+                    rf.extract(member, temp_dir)
         else:
             with zipfile.ZipFile(archive_path, 'r') as zf:
-                zf.extractall(temp_dir)
+                for info in zf.infolist():
+                    if config.CANCEL_TRANSLATION:
+                        break
+                    zf.extract(info, temp_dir)
     except Exception as exc:
         return [], str(exc)
 
@@ -4829,75 +5107,234 @@ def _extract_archive_images(archive_path, temp_dir):
     return image_paths, ""
 
 
-def process_pdf(pdf_path, yolo_model, provider, target_language="Indonesian",
-                source_language="English", render_only=False):
-    """Processes a PDF page-by-page using Multi-Page Mosaic Batching."""
-    print(f"\nProcessing PDF: {os.path.basename(pdf_path)}")
-
-    temp_dir = os.path.join(config.DATA_DIR, "keryx_cache", f"pdf_temp_{uuid.uuid4().hex[:8]}")
-    os.makedirs(temp_dir, exist_ok=True)
-
-    try:
-        print("Extracting PDF pages...")
-        try:
-            page_paths = _extract_pdf_pages(pdf_path, temp_dir)
-        except Exception as e:
-            print(f"[!] Could not open PDF file: {e}")
-            return
-        if config.CANCEL_TRANSLATION:
-            print("\n[PDF] Extraction cancelled.")
-            return
-
-        total_pages = len(page_paths)
-
-        sfx_names = {
-            path: _scoped_image_name(pdf_path, temp_dir, path)
-            for path in page_paths
-        }
-        results, outcomes = _process_image_batch_with_outcomes(
-            page_paths, yolo_model, provider=provider, target_language=target_language,
-            source_language=source_language, sfx_names=sfx_names,
-            render_only=render_only,
+def _open_workspace_job(
+    input_path, kind, target_language, source_language, workspace_action
+):
+    """Acquire lock and decide fresh/continue/delete for a work workspace."""
+    ws = workspace.Workspace.for_input(input_path, kind=kind)
+    had_existing = os.path.isdir(ws.dir) or os.path.isfile(ws.manifest_path)
+    if not ws.acquire():
+        print(
+            "[!] Workspace input ini sedang dipakai proses lain. "
+            "Tunggu proses tersebut selesai lalu coba lagi."
         )
+        return None, None
+    try:
+        ws.load_manifest()
+        action = workspace_action
+        if action == "delete":
+            if ws.manifest is not None or had_existing:
+                print("[Workspace] Menghapus workspace tersimpan...")
+                removed = ws.delete_workspace()
+                if removed:
+                    print("[Workspace] Workspace dihapus.")
+                else:
+                    print(
+                        "[!] Workspace gagal dihapus sepenuhnya; periksa folder: "
+                        f"{ws.dir}"
+                    )
+                return ws, "deleted"
+            print("[Workspace] Tidak ada workspace tersimpan untuk input ini.")
+            # Acquiring the lock created an empty workspace directory if none
+            # existed yet; remove it so a no-op delete leaves no litter.
+            ws.delete_workspace()
+            return ws, "noop"
+        if ws.manifest is not None:
+            if action in (None, "continue"):
+                result = ws.prepare_existing(target_language, source_language)
+                if result is not None:
+                    total = len(result["runtime"])
+                    done = int(result["completed"])
+                    print(
+                        f"[Workspace] Melanjutkan: {done}/{total} halaman "
+                        f"selesai dan valid; {total - done} halaman dirender."
+                    )
+                    return ws, "continue"
+                print(
+                    "[Workspace] Data workspace rusak/tidak lengkap; "
+                    "memulai ulang dari sumber."
+                )
+                ws.reset_contents()
+                return ws, "fresh"
+            print("[Workspace] Memulai ulang; progres workspace lama dihapus.")
+            ws.reset_contents()
+            return ws, "fresh"
+        # No manifest yet.  A partial folder from a crash during extraction is
+        # safely cleared and re-extracted; unidentified legacy temp folders are
+        # never consulted at all.
+        ws.reset_contents()
+        return ws, "fresh"
+    except Exception:
+        try:
+            ws.release()
+        except Exception:
+            pass
+        raise
 
-        valid_paths = [p for p in results if p and os.path.exists(p)]
-        fmt = _resolve_export_fmt(pdf_path)
-        incomplete_render = render_only and len(valid_paths) < len(page_paths)
-        if incomplete_render:
+
+def _finalize_workspace_job(
+    ws, input_path, target_language, results, outcomes, total_pages,
+    render_only, label,
+):
+    """Export once only when every page succeeded; else keep workspace."""
+    valid_paths = [p for p in results if p and os.path.exists(p)]
+    missing = max(0, int(total_pages) - len(valid_paths))
+    outcome_list = list(outcomes or [])
+    failed = sum(
+        1 for o in outcome_list
+        if isinstance(o, dict) and o.get("status") == "failed"
+    )
+    skipped = sum(
+        1 for o in outcome_list
+        if isinstance(o, dict) and o.get("status") == "skipped"
+    )
+    unfinished = max(missing, failed + skipped)
+    all_success = (
+        missing == 0
+        and len(outcome_list) == int(total_pages)
+        and not config.CANCEL_TRANSLATION
+        and all(
+            isinstance(outcome, dict) and outcome.get("status") == "success"
+            for outcome in outcome_list
+        )
+    )
+    fmt = _resolve_export_fmt(input_path)
+    exported = False
+    if all_success:
+        if fmt == "none":
+            exported = _copy_workspace_outputs(ws, input_path, target_language)
+        elif valid_paths:
+            out_path = _make_output_path(
+                input_path, target_language, output_ext=f".{fmt}"
+            )
+            arcnames = [ws.arcname_for_output(path) for path in valid_paths]
+            exported = _export_archive(
+                valid_paths, out_path, fmt, arcnames=arcnames
+            )
+        else:
+            print("[!] Tidak ada halaman untuk diekspor.")
+    else:
+        if config.CANCEL_TRANSLATION:
             print(
-                f"  [Render-only] {len(page_paths) - len(valid_paths)} halaman "
-                "belum ada di cache; output PDF/arsip lama dipertahankan (0 API)."
+                f"[Workspace] Dibatalkan; {len(valid_paths)}/{total_pages} "
+                "halaman tersimpan."
+            )
+        elif render_only:
+            print(
+                f"  [Render-only] {unfinished} halaman belum ada di cache; "
+                "output PDF/arsip lama dipertahankan (0 API)."
+            )
+        else:
+            print(
+                f"[!] {unfinished} halaman belum selesai (gagal: {failed}, "
+                f"dilewati: {skipped}); output final tidak diekspor."
             )
 
-        if (
-            not incomplete_render
-            and fmt != "none"
-            and valid_paths
-            and not config.CANCEL_TRANSLATION
-        ):
-            out_path = _make_output_path(pdf_path, target_language, output_ext=f".{fmt}")
-            _export_archive(valid_paths, out_path, fmt)
-
-        if not incomplete_render and fmt == "none" and valid_paths:
-            first = valid_paths[0]
-            src_dir = os.path.dirname(first)
-            dst_dir = os.path.join(os.path.dirname(pdf_path),
-                                   os.path.basename(src_dir))
-            if os.path.isdir(src_dir):
-                try:
-                    if os.path.exists(dst_dir):
-                        shutil.rmtree(dst_dir, ignore_errors=True)
-                    shutil.copytree(src_dir, dst_dir)
-                    print(f"Kept PNGs: {dst_dir}")
-                except Exception as e:
-                    print(f"[!] Failed to copy output: {e}")
-
-        _print_batch_outcome_summary(
-            "PDF", pdf_path, target_language, outcomes
+    _print_batch_outcome_summary(
+        label, input_path, target_language, outcomes
+    )
+    if exported:
+        if ws.delete_workspace():
+            print("[Workspace] Selesai! Workspace progres dihapus.")
+        else:
+            print(
+                "[!] Ekspor selesai, tetapi folder workspace gagal dihapus: "
+                f"{ws.dir}"
+            )
+    else:
+        print(
+            "[Workspace] Progres disimpan; jalankan ulang untuk melanjutkan: "
+            f"{ws.dir}"
         )
+    return exported
 
+
+def process_pdf(pdf_path, yolo_model, provider, target_language="Indonesian",
+                source_language="English", render_only=False,
+                workspace_action=None):
+    """Processes a PDF page-by-page using Multi-Page Mosaic Batching."""
+    print(f"\nProcessing PDF: {os.path.basename(pdf_path)}")
+    ws, mode = _open_workspace_job(
+        pdf_path, "pdf", target_language, source_language, workspace_action
+    )
+    if ws is None:
+        return
+    if mode in ("deleted", "noop"):
+        ws.release()
+        return
+    try:
+        if mode == "continue":
+            page_paths = ws.source_paths()
+            if ws.source_invalid_indices:
+                if not _repair_workspace_sources(ws, pdf_path, "pdf"):
+                    if config.CANCEL_TRANSLATION:
+                        print("\n[PDF] Pemulihan sumber dibatalkan.")
+                    else:
+                        print(
+                            "[!] Gagal memulihkan sumber halaman; "
+                            "workspace disimpan."
+                        )
+                    return
+        else:
+            print("Extracting PDF pages...")
+            try:
+                page_paths = _extract_pdf_pages(pdf_path, ws.source_dir)
+            except Exception as exc:
+                print(f"[!] Could not open PDF file: {exc}")
+                ws.delete_workspace()
+                return
+            if config.CANCEL_TRANSLATION:
+                print("\n[PDF] Extraction cancelled.")
+                ws.delete_workspace()
+                return
+            if not page_paths:
+                print("[!] No pages found in PDF.")
+                ws.delete_workspace()
+                return
+            try:
+                ws.initialize_pages(
+                    page_paths, target_language, source_language
+                )
+            except Exception as exc:
+                print(f"[!] Gagal menyiapkan workspace: {exc}")
+                ws.delete_workspace()
+                return
+
+        image_paths = page_paths
+        total_pages = len(image_paths)
+        sfx_names = {
+            path: _scoped_image_name(pdf_path, ws.source_dir, path)
+            for path in image_paths
+        }
+        output_paths = ws.output_paths()
+        skip_indices = set(ws.valid_indices) if mode == "continue" else set()
+
+        def _on_page_done(global_index, status, out_path, reason):
+            sfx_name = None
+            if 0 <= global_index < len(image_paths):
+                sfx_name = sfx_names.get(image_paths[global_index])
+            ws.handle_page_status(
+                global_index, status, out_path, reason, sfx_name=sfx_name
+            )
+
+        try:
+            workspace.cleanup_work_root(current_dir=ws.dir)
+        except Exception:
+            pass
+
+        results, outcomes = _process_image_batch_with_outcomes(
+            image_paths, yolo_model, provider=provider,
+            target_language=target_language, source_language=source_language,
+            sfx_names=sfx_names, render_only=render_only,
+            output_paths=output_paths, skip_indices=skip_indices,
+            on_page_done=_on_page_done,
+        )
+        _finalize_workspace_job(
+            ws, pdf_path, target_language, results, outcomes,
+            total_pages, render_only, "PDF",
+        )
     finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        ws.release()
 
 
 def setup_rarfile():
@@ -4936,71 +5373,93 @@ def setup_rarfile():
 
 
 def process_archive(archive_path, yolo_model, provider, target_language="Indonesian",
-                    source_language="English", render_only=False):
+                    source_language="English", render_only=False,
+                    workspace_action=None):
     """Processes CBZ/ZIP/CBR/RAR archives using Multi-Page Mosaic Batching."""
     print(f"\nProcessing Archive: {os.path.basename(archive_path)}")
-
-    temp_dir = os.path.join(config.DATA_DIR, "keryx_cache", f"archive_temp_{uuid.uuid4().hex[:8]}")
-    os.makedirs(temp_dir, exist_ok=True)
-
-    print("Extracting archive...")
-    image_paths, error = _extract_archive_images(archive_path, temp_dir)
-    if error:
-        print(f"[!] Extraction failed: {error}")
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        return
-
-    total = len(image_paths)
-
-    if total == 0:
-        print("[!] No images found in archive.")
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        return
-
-    print(f"Found {total} images (Sorted numerically). Starting Multi-Page Batch translation...")
-    sfx_names = {
-        path: _scoped_image_name(archive_path, temp_dir, path)
-        for path in image_paths
-    }
-    results, outcomes = _process_image_batch_with_outcomes(
-        image_paths, yolo_model, provider=provider, target_language=target_language,
-        source_language=source_language, sfx_names=sfx_names,
-        render_only=render_only,
+    ws, mode = _open_workspace_job(
+        archive_path, "archive", target_language, source_language,
+        workspace_action,
     )
-
-    valid_paths = [p for p in results if p and os.path.exists(p)]
-    fmt = _resolve_export_fmt(archive_path)
-    incomplete_render = render_only and len(valid_paths) < len(image_paths)
-    if incomplete_render:
-        print(
-            f"  [Render-only] {len(image_paths) - len(valid_paths)} halaman "
-            "belum ada di cache; output PDF/arsip lama dipertahankan (0 API)."
-        )
-
-    if (
-        not incomplete_render
-        and fmt != "none"
-        and valid_paths
-        and not config.CANCEL_TRANSLATION
-    ):
-        out_path = _make_output_path(archive_path, target_language, output_ext=f".{fmt}")
-        _export_archive(valid_paths, out_path, fmt)
-
-    if not incomplete_render and fmt == "none" and valid_paths:
-        first = valid_paths[0]
-        src_dir = os.path.dirname(first)
-        dst_dir = os.path.join(os.path.dirname(archive_path),
-                               os.path.basename(src_dir))
-        if os.path.isdir(src_dir):
+    if ws is None:
+        return
+    if mode in ("deleted", "noop"):
+        ws.release()
+        return
+    try:
+        if mode == "continue":
+            image_paths = ws.source_paths()
+            if ws.source_invalid_indices:
+                if not _repair_workspace_sources(ws, archive_path, "archive"):
+                    if config.CANCEL_TRANSLATION:
+                        print("\n[Archive] Pemulihan sumber dibatalkan.")
+                    else:
+                        print(
+                            "[!] Gagal memulihkan sumber halaman; "
+                            "workspace disimpan."
+                        )
+                    return
+        else:
+            print("Extracting archive...")
+            image_paths, error = _extract_archive_images(
+                archive_path, ws.source_dir
+            )
+            if error:
+                print(f"[!] Extraction failed: {error}")
+                ws.delete_workspace()
+                return
+            if config.CANCEL_TRANSLATION:
+                print("\n[Archive] Extraction cancelled.")
+                ws.delete_workspace()
+                return
+            if not image_paths:
+                print("[!] No images found in archive.")
+                ws.delete_workspace()
+                return
             try:
-                if os.path.exists(dst_dir):
-                    shutil.rmtree(dst_dir, ignore_errors=True)
-                shutil.copytree(src_dir, dst_dir)
-                print(f"Kept PNGs: {dst_dir}")
-            except Exception as e:
-                print(f"[!] Failed to copy output: {e}")
+                ws.initialize_pages(
+                    image_paths, target_language, source_language
+                )
+            except Exception as exc:
+                print(f"[!] Gagal menyiapkan workspace: {exc}")
+                ws.delete_workspace()
+                return
+            print(
+                f"Found {len(image_paths)} images (Sorted numerically). "
+                "Starting Multi-Page Batch translation..."
+            )
 
-    _print_batch_outcome_summary(
-        "Archive", archive_path, target_language, outcomes
-    )
-    shutil.rmtree(temp_dir, ignore_errors=True)
+        total = len(image_paths)
+        sfx_names = {
+            path: _scoped_image_name(archive_path, ws.source_dir, path)
+            for path in image_paths
+        }
+        output_paths = ws.output_paths()
+        skip_indices = set(ws.valid_indices) if mode == "continue" else set()
+
+        def _on_page_done(global_index, status, out_path, reason):
+            sfx_name = None
+            if 0 <= global_index < len(image_paths):
+                sfx_name = sfx_names.get(image_paths[global_index])
+            ws.handle_page_status(
+                global_index, status, out_path, reason, sfx_name=sfx_name
+            )
+
+        try:
+            workspace.cleanup_work_root(current_dir=ws.dir)
+        except Exception:
+            pass
+
+        results, outcomes = _process_image_batch_with_outcomes(
+            image_paths, yolo_model, provider=provider,
+            target_language=target_language, source_language=source_language,
+            sfx_names=sfx_names, render_only=render_only,
+            output_paths=output_paths, skip_indices=skip_indices,
+            on_page_done=_on_page_done,
+        )
+        _finalize_workspace_job(
+            ws, archive_path, target_language, results, outcomes,
+            total, render_only, "Archive",
+        )
+    finally:
+        ws.release()

@@ -3,6 +3,11 @@
 Every directory listed here only holds data that the app can rebuild on the
 next run: page detections, translations, LaMa inpaint results and debug mask
 images.  Source pages and already rendered outputs are never touched.
+
+Saved resume workspaces (``keryx_cache/work``) are deliberately **not** part
+of this list: they are resumable job progress, not disposable cache.  They are
+removed after a complete export, by the explicit resume dialog, or by the
+age/disk cleanup in ``services.workspace``.
 """
 import os
 

@@ -840,7 +840,7 @@ class AdvancedSettingsDialog(ctk.CTkToplevel):
             value=bool(getattr(cfg, "widen_narrow_box", True))
         )
         wchk = ctk.CTkCheckBox(
-            widen_frame, text="Lebarkan kotak sempit (anti kolom vertikal)",
+            widen_frame, text="Tangani kotak sempit (vertikal pendek / lebarkan)",
             variable=widen_narrow, font=FONT_SMALL, text_color=COLOR_TEXT,
             fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
             border_color=COLOR_BORDER_STRONG, checkmark_color=COLOR_ACCENT_FG,

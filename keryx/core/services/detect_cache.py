@@ -42,7 +42,7 @@ import keryx.core.config as config
 CACHE_VERSION = 3
 _SIGNATURE_PREFIX = b"keryx-detect-v2"
 # Bounds are counted per page and per stored byte, not per cache file.
-_MAX_PAGES = 8000
+_MAX_PAGES = 20000
 _MAX_BYTES = 1024 * 1024 * 1024
 _PRUNE_KEEP_RATIO = 0.8
 _TOUCH_INTERVAL_SECONDS = 60.0

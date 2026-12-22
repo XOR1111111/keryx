@@ -485,6 +485,82 @@ def latest_restore_time(image_name, legacy=False):
     return latest
 
 
+def _revision_single(image_name, legacy=False):
+    """Ringkasan keputusan efektif (exclude/pulihkan) untuk satu gambar.
+
+    Yang di-hash hanya box yang benar-benar masih dibuang setelah aturan
+    ``pinned`` dan keberadaan file crop diperhitungkan.  Mengubah mode filter,
+    memulihkan box, menambah exclude, atau menghapus crop akan mengubah nilai
+    ini; pekerjaan yang tidak mengubah keputusan efektif tidak memicu render
+    ulang.
+    """
+    data = _read(image_name, legacy=legacy)
+    keys = sorted(_keys_from_data(data))
+    try:
+        active = 1 if bool(getattr(config, "FILTER_SFX_AKTIF", True)) else 0
+    except Exception:
+        active = 1
+    try:
+        source = str(getattr(config, "SOURCE_LANGUAGE", "English") or "English").strip().lower()
+    except Exception:
+        source = "english"
+    try:
+        mode = str(getattr(config, "FILTER_SFX_MODE", "ringan") or "ringan").strip().lower()
+    except Exception:
+        mode = "ringan"
+    payload = "|".join(("wsfilter-v1", str(active), source, mode, *keys))
+    return hashlib.sha1(payload.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def revision_names():
+    """Satu kali listing folder exclude untuk validasi banyak halaman."""
+    try:
+        return sorted(os.listdir(exclude_root()))
+    except Exception:
+        return []
+
+
+def revision(image_name, names=None):
+    """Revisi keputusan filter SFX untuk satu halaman (termasuk segmen webtoon).
+
+    Dipakai workspace resume untuk memvalidasi halaman tanpa membaca ulang
+    seluruh arsip: bila keputusan filter pada halaman berubah, halaman itu
+    dirender ulang; halaman lain tetap valid.  ``names`` boleh diisi hasil
+    ``revision_names()`` agar validasi ratusan halaman tidak melakukan
+    ``os.listdir`` berulang kali.
+    """
+    parts = ["base:" + _revision_single(image_name)]
+    try:
+        cache_prefix = cache_key(image_name) + "_w"
+        if names is None:
+            names = revision_names()
+        stems = [
+            name[:-5] for name in names if name.endswith(".json")
+        ]
+        legacy_stem = legacy_image_stem(image_name)
+        legacy_prefix = legacy_stem + "_w" if legacy_stem else ""
+        # Only resolve legacy ownership when a legacy segment file actually
+        # exists; otherwise resume validation would scan _scope for every page.
+        has_legacy = bool(
+            legacy_prefix
+            and any(stem.startswith(legacy_prefix) for stem in stems)
+            and legacy_fallback_allowed(image_name)
+        )
+        if not has_legacy:
+            legacy_prefix = ""
+        for stem in stems:
+            if stem.startswith(cache_prefix):
+                parts.append(f"{stem}:{_revision_single(stem)}")
+            elif legacy_prefix and stem.startswith(legacy_prefix):
+                parts.append(
+                    f"legacy:{stem}:{_revision_single(stem, legacy=True)}"
+                )
+    except Exception:
+        pass
+    payload = "|".join(sorted(parts))
+    return hashlib.sha1(payload.encode("utf-8", "replace")).hexdigest()[:16]
+
+
 def pending_total(prefixes=None):
     """Jumlah kandidat yang masih dibuang (belum dipilah).
 

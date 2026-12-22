@@ -513,9 +513,48 @@ class DebugFilterDialog(ctk.CTkToplevel):
 
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.bind("<Escape>", lambda _e: self.destroy())
+        self._bind_gallery_keyboard()
 
         self.refresh()
         self.after(100, self._deiconify_locked)
+
+    def _bind_gallery_keyboard(self):
+        """Scroll the gallery with arrows/PageUp/PageDown/Home/End.
+
+        CTkScrollableFrame only wires mouse wheel events to its internal
+        canvas, so without explicit bindings the canvas ignores keyboard
+        navigation even when the dialog is focused.
+        """
+        for sequence in ("<Up>", "<Down>", "<Prior>", "<Next>",
+                         "<Home>", "<End>"):
+            try:
+                self.bind(sequence, self._on_gallery_key, add="+")
+            except Exception:
+                pass
+
+    def _on_gallery_key(self, event):
+        canvas = getattr(getattr(self, "gallery", None), "_parent_canvas", None)
+        if canvas is None:
+            return None
+        key = str(getattr(event, "keysym", "") or "")
+        try:
+            if key == "Up":
+                canvas.yview_scroll(-1, "units")
+            elif key == "Down":
+                canvas.yview_scroll(1, "units")
+            elif key == "Prior":
+                canvas.yview_scroll(-1, "pages")
+            elif key == "Next":
+                canvas.yview_scroll(1, "pages")
+            elif key == "Home":
+                canvas.yview_moveto(0.0)
+            elif key == "End":
+                canvas.yview_moveto(1.0)
+            else:
+                return None
+        except Exception:
+            return None
+        return "break"
 
     def _deiconify_locked(self):
         """Show the dialog and pin its size while the window manager settles."""
@@ -529,7 +568,18 @@ class DebugFilterDialog(ctk.CTkToplevel):
             x = max(0, (self.winfo_screenwidth() - width) // 2)
             y = max(0, (self.winfo_screenheight() - height) // 2)
         self.deiconify()
+        self.lift()
         lock_toplevel_size(self, width, height, x, y)
+        # Keyboard scrolling needs focus on the dialog/canvas.  Focusing the
+        # canvas also lets PageUp/PageDown reach the toplevel binding.
+        try:
+            self.focus_force()
+            canvas = getattr(self.gallery, "_parent_canvas", None)
+            if canvas is not None:
+                canvas.configure(takefocus=1)
+                canvas.focus_set()
+        except Exception:
+            pass
 
     # ==========================================
     # DATA
