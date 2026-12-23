@@ -22,6 +22,7 @@ from keryx.core.yolo_onnx import YOLOONNX as YOLO
 from keryx.core.providers.base import ProviderError
 import keryx.core.config as config
 from keryx.core.services import translation_cache, detect_cache, sfx_exclude, workspace
+from keryx.core.services import editor_store
 from keryx.core.services import api_pool_state
 from keryx.core.services.rate_limiter import rate_limiter, QuotaExhaustedError
 from keryx.core.services.image_service import (
@@ -926,6 +927,40 @@ def _detect_page_units(img, yolo_model, image_name):
             kinds,
         )
 
+    # Legacy / non-class-aware detectors (eyecyre, MangaLens) run several
+    # prediction stages plus the inverted dark-narration pass, which makes a
+    # cache miss expensive (and may trigger a CUDA OOM retry on CPU).  Cache
+    # their post-filtered boxes and balloon masks the same way as RT-DETR.
+    mask_source = "legacy"
+    model_id = getattr(yolo_model, "model_id", "") or "legacy"
+    revision = getattr(getattr(yolo_model, "spec", None), "revision", "") or ""
+    cached_units = None
+    page_signature = ""
+    if detect_cache.is_enabled():
+        page_signature = detect_cache.image_signature(img)
+        cached_units = detect_cache.lookup(
+            page_signature, model_id, revision, mask_source
+        )
+
+    if cached_units is not None:
+        print(f"  [Detect] {len(cached_units)} unit dari cache deteksi.")
+        filtered_boxes = [
+            [int(v) for v in unit["box"][:4]] for unit in cached_units
+        ]
+        shape_masks = {
+            tuple(int(v) for v in unit["box"][:4]): unit["mask"]
+            for unit in cached_units
+            if unit.get("mask") is not None
+        }
+        count = len(filtered_boxes)
+        return (
+            filtered_boxes,
+            shape_masks,
+            ["bubble"] * count,
+            [[] for _ in range(count)],
+            ["speech"] * count,
+        )
+
     prediction_stages = [
         {"conf": 0.28, "iou": 0.45},
         {"conf": 0.18, "iou": 0.55},
@@ -970,6 +1005,22 @@ def _detect_page_units(img, yolo_model, image_name):
 
     count = len(filtered_boxes)
     sorted_masks = _crop_shape_masks(filtered_boxes, page_mask)
+
+    if page_signature and filtered_boxes:
+        units = []
+        for box in filtered_boxes:
+            clean_box = [int(v) for v in box[:4]]
+            units.append({
+                "box": clean_box,
+                "mode": "bubble",
+                "kind": "speech",
+                "hints": [],
+                "mask": sorted_masks.get(tuple(clean_box)),
+            })
+        detect_cache.remember(
+            page_signature, model_id, revision, mask_source, units
+        )
+
     return (
         filtered_boxes,
         sorted_masks,
@@ -1081,6 +1132,33 @@ def _make_output_path(input_path, target_language, output_ext=None):
 
     ext = output_ext if output_ext is not None else _page_output_ext(os.path.splitext(input_path)[1].lower())
     return os.path.join(output_dir, f"{name_without_ext}{ext}")
+
+
+def _editor_render_pending(img_path, target_language, source_language,
+                           output_path):
+    """True when manual editor edits are newer than the existing output."""
+    try:
+        if not output_path or not os.path.exists(output_path):
+            return False
+        img = cv2.imdecode(
+            np.fromfile(img_path, dtype=np.uint8), cv2.IMREAD_COLOR
+        )
+        if img is None:
+            return False
+        sig = translation_cache.image_signature(img)
+        if not sig:
+            return False
+        record = editor_store.load_record(sig, target_language, source_language)
+        if not record:
+            return False
+        updated = float(record.get("updated_at") or 0.0)
+        if updated <= 0:
+            updated = editor_store.latest_mtime(
+                sig, target_language, source_language
+            )
+        return updated > os.path.getmtime(output_path) + 1e-6
+    except Exception:
+        return False
 
 
 def _resolve_batch_output_path(img_path, target_language, output_paths=None):
@@ -1398,7 +1476,7 @@ def _min_font_placement():
 
 
 def _prepare_smart_balloon_render(coordinate_map, translations, hint_map,
-                                  mode_map, kind_map):
+                                  mode_map, kind_map, protected_ids=None):
     """Prepare render-only units for smart balloon placement.
 
     Only mode ``balloon`` changes: when one cached translation covers several
@@ -1412,11 +1490,15 @@ def _prepare_smart_balloon_render(coordinate_map, translations, hint_map,
     if placement_mode != "balloon":
         return coordinate_map, translations, None
 
+    protected = {str(v) for v in (protected_ids or ())}
     render_translations = {}
     render_coordinate_map = dict(coordinate_map)
     unit_hint_overrides = {}
     for num, text in translations.items():
         if num not in coordinate_map:
+            render_translations[num] = text
+            continue
+        if str(num) in protected:
             render_translations[num] = text
             continue
         box_key = tuple(int(v) for v in coordinate_map[num])
@@ -1474,7 +1556,8 @@ def _split_translation_for_hints(text, hints):
 def _composite_translations(main_image_pil, main_draw, coordinate_map, translations,
                             img_width, img_height, target_language, shape_masks=None,
                             box_modes=None, text_hints=None, box_kinds=None,
-                            unit_hint_overrides=None):
+                            unit_hint_overrides=None, layout_overrides=None,
+                            precleaned_pil=None, cleaned_sink=None):
     """Draw translated text back onto the page, skipping SKIP/empty and odd boxes.
 
     Text removal:
@@ -1485,6 +1568,13 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
                drawn on top of the original lettering.
     - "off"  → keep the original lettering; only overlay the translation.
     """
+    current_layouts = {
+        str(k): v for k, v in (layout_overrides or {}).items() if isinstance(v, dict)
+    }
+
+    def _layout_for(num):
+        return current_layouts.get(str(num)) or {}
+
     active = []
     for num, text in translations.items():
         if num not in coordinate_map:
@@ -1520,17 +1610,23 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
     unit_kinds = [
         _meta(box_kinds, coordinate_map[num], "speech") for num, _text in active
     ]
-    # === Stage 0: hapus teks asli (AI Inpaint) ===
-    shape_cache = {}
-    for num, _text in active:
-        bx1, by1, bx2, by2 = coordinate_map[num]
-        hint_mask = (shape_masks or {}).get((int(bx1), int(by1), int(bx2), int(by2)))
-        shape_cache[num] = detect_bubble_shape(
-            main_image_pil, bx1, by1, bx2, by2, mask=hint_mask
-        )
-
-    page_cleaned = False
     clean_mode = str(getattr(config, "CLEAN_MODE", "lama")).strip().lower()
+    page_cleaned = False
+    if precleaned_pil is not None and clean_mode != "off":
+        # Caller (the editor preview) already has the erased page for this
+        # exact set of active bubbles, so only the text layout/draw pass runs.
+        main_image_pil.paste(precleaned_pil, (0, 0))
+        main_draw = ImageDraw.Draw(main_image_pil)
+        page_cleaned = True
+    else:
+        # === Stage 0: hapus teks asli (AI Inpaint) ===
+        shape_cache = {}
+        for num, _text in active:
+            bx1, by1, bx2, by2 = coordinate_map[num]
+            hint_mask = (shape_masks or {}).get((int(bx1), int(by1), int(bx2), int(by2)))
+            shape_cache[num] = detect_bubble_shape(
+                main_image_pil, bx1, by1, bx2, by2, mask=hint_mask
+            )
 
     index_of = {num: i for i, (num, _text) in enumerate(active)}
     text_of = {num: text for num, text in active}
@@ -1567,6 +1663,20 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
         bx1_raw, by1_raw, bx2_raw, by2_raw = [int(v) for v in box]
         ball_w_raw = max(1, bx2_raw - bx1_raw)
         ball_h_raw = max(1, by2_raw - by1_raw)
+
+        manual_box = _layout_for(num).get("draw_box")
+        if manual_box:
+            try:
+                mx1, my1, mx2, my2 = [int(v) for v in manual_box[:4]]
+            except Exception:
+                mx1 = my1 = mx2 = my2 = 0
+            if mx2 > mx1 and my2 > my1:
+                mx1 = max(0, min(img_width, mx1))
+                my1 = max(0, min(img_height, my1))
+                mx2 = max(0, min(img_width, mx2))
+                my2 = max(0, min(img_height, my2))
+                if mx2 - mx1 >= 4 and my2 - my1 >= 4:
+                    return (mx1, my1, mx2, my2, False)
 
         hints = unit_hints[index_of[num]] or []
         if not hints or unit_kinds[index_of[num]] == "free":
@@ -1769,7 +1879,9 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
             box_modes=modes, text_hints=hints,
         )
 
-    if clean_mode == "off":
+    if precleaned_pil is not None and clean_mode != "off":
+        pass  # cleaned page was pasted above
+    elif clean_mode == "off":
         # Keep the original lettering and only overlay the translation.
         page_cleaned = True
         print("  [Erase] disabled (CLEAN_MODE=off): original text kept.")
@@ -1795,6 +1907,11 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
                 main_image_pil.paste(cleaned_image, (0, 0))
                 main_draw = ImageDraw.Draw(main_image_pil)
                 page_cleaned = True
+                if cleaned_sink is not None:
+                    try:
+                        cleaned_sink["pil"] = cleaned_image
+                    except Exception:
+                        pass
             else:
                 global _lama_hint_shown
                 if not _lama_hint_shown:
@@ -1821,6 +1938,8 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
     # moved sideways.  Lines that do not collide keep their original position.
     def _draw_args(num, is_free):
         x1, y1, x2, y2, widened = placement_boxes[num]
+        layout = _layout_for(num)
+        manual_placement = bool(layout.get("draw_box"))
         smart_shared = (
             str(getattr(config, "TEXT_PLACEMENT", "balloon") or "balloon").lower() == "balloon"
             and _is_shared_balloon(num)
@@ -1832,6 +1951,20 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
         text_color, stroke_color = _resolve_text_colors(
             main_image_pil, x1, y1, x2, y2, is_free
         )
+        forced_font = None
+        try:
+            forced_font = int(layout.get("font_size") or 0) or None
+        except Exception:
+            forced_font = None
+        text_align = str(layout.get("align") or "center").strip().lower()
+        if text_align not in ("left", "center", "right"):
+            text_align = "center"
+        if manual_placement:
+            line_limit = max(1, x2 - x1)
+        elif smart_shared and not is_free:
+            line_limit = max(1, x2 - x1)
+        else:
+            line_limit = _line_width_limit(num)
         return dict(
             target_language=target_language,
             text_color=text_color, stroke_color=stroke_color,
@@ -1842,20 +1975,18 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
             # proportional floor.
             min_font_size=(
                 _min_font_placement()
-                if (widened or vertical)
+                if (manual_placement or widened or vertical)
                 else getattr(config, "LAMA_MIN_FONT", 14)
             ),
             strict_min_font=True,
             free_text=is_free,
-            max_line_width=(
-                max(1, x2 - x1)
-                if (smart_shared and not is_free)
-                else _line_width_limit(num)
-            ),
+            max_line_width=line_limit,
             balloon_box=(
-                None if (is_free or widened or smart_shared)
+                None if (manual_placement or is_free or widened or smart_shared)
                 else coordinate_map[num]
             ),
+            forced_font_size=forced_font,
+            text_align=text_align,
         )
 
     info = {}
@@ -1929,7 +2060,8 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
                 mover = left if room_l >= room_r else right
             victim = right if mover == left else left
             if mover in line_map and line_map[mover]:
-                pairs.append((mover, victim))
+                if not _layout_for(mover).get("draw_box"):
+                    pairs.append((mover, victim))
 
     _GAP = 0
     line_shift = {num: {} for num, _t in active}
@@ -2578,6 +2710,8 @@ _MOSAIC_ITEM_GAP = 12
 _MOSAIC_INNER_PAD = 16
 _MOSAIC_MIN_COL_W = 120
 _MOSAIC_MAX_COLS = 4
+_MOSAIC_BORDER_COLOR = (195, 195, 195)
+_MOSAIC_BORDER_W = 2
 
 
 def _mosaic_layout(crops, assignment, ncols):
@@ -2700,14 +2834,18 @@ def _mosaic_improve_assignment(crops, assignment, ncols, budget=3000):
     return assignment
 
 
-def _build_mosaic(crop_list, max_height=None):
+def _build_mosaic(crop_list, max_height=None, id_map_out=None):
     """Compose ID-labelled crops into a compact balanced mosaic.
 
     Crops are placed into height-balanced columns (tallest first) and the
     column count is chosen to minimise the canvas area (capped at 4 columns).
-    Every crop still gets a red rounded ``ID: n`` badge above it, and the
-    finished mosaic is downscaled to ``MAX_MOSAIK_DIM`` / ``max_height`` on the
-    long side when needed.
+    Every crop gets a red rounded ``ID: n`` badge above it, a 2 px light-gray
+    border around the crop box, and the finished mosaic is downscaled to
+    ``MAX_MOSAIK_DIM`` / ``max_height`` on the long side when needed.
+
+    When *id_map_out* (a dict) is provided, IDs are renumbered ``"1".."N"`` in
+    left-to-right, top-to-bottom visual order and ``id_map_out[vis_id] = orig_id``
+    is populated so callers can map responses back to the original IDs.
     """
     if not crop_list:
         return None
@@ -2727,6 +2865,15 @@ def _build_mosaic(crop_list, max_height=None):
     _score, ncols, assignment = best
     total_w, total_h, cols, col_widths = _mosaic_layout(crops, assignment, ncols)
 
+    pos_to_id = None
+    if id_map_out is not None:
+        visual_positions = sorted(
+            (r_idx, c_idx)
+            for c_idx, col in enumerate(cols)
+            for r_idx in range(len(col))
+        )
+        pos_to_id = {pos: str(i) for i, pos in enumerate(visual_positions, start=1)}
+
     canvas = Image.new("RGB", (max(1, total_w), max(1, total_h)), color=(255, 255, 255))
     drawer = ImageDraw.Draw(canvas)
 
@@ -2736,9 +2883,12 @@ def _build_mosaic(crop_list, max_height=None):
         badge_font = ImageFont.load_default()
 
     x = _MOSAIC_PAD
-    for col, col_w in zip(cols, col_widths):
+    for c_idx, (col, col_w) in enumerate(zip(cols, col_widths)):
         y = _MOSAIC_PAD
-        for num, crop in col:
+        for r_idx, (orig_num, crop) in enumerate(col):
+            num = pos_to_id[(r_idx, c_idx)] if pos_to_id is not None else orig_num
+            if id_map_out is not None:
+                id_map_out[num] = orig_num
             label = f"ID: {num}"
             try:
                 bbox = drawer.textbbox((0, 0), label, font=badge_font)
@@ -2762,7 +2912,13 @@ def _build_mosaic(crop_list, max_height=None):
                 fill=(255, 255, 255),
                 font=badge_font,
             )
-            canvas.paste(crop, (x, y + _MOSAIC_BADGE_H))
+            crop_y = y + _MOSAIC_BADGE_H
+            canvas.paste(crop, (x, crop_y))
+            drawer.rectangle(
+                [x, crop_y, x + crop.width - 1, crop_y + crop.height - 1],
+                outline=_MOSAIC_BORDER_COLOR,
+                width=_MOSAIC_BORDER_W,
+            )
             y += _MOSAIC_BADGE_H + crop.height + _MOSAIC_ITEM_GAP + _MOSAIC_GAP_Y
         x += col_w + _MOSAIC_GAP_X
 
@@ -2780,6 +2936,15 @@ def _build_mosaic(crop_list, max_height=None):
         canvas = canvas.resize(new_size, Image.Resampling.LANCZOS)
 
     return canvas
+
+
+def _remap_mosaic_crops(local_crops, visual_to_orig, outer_map):
+    """Reorder *local_crops* and *outer_map* keys to match visual mosaic IDs."""
+    by_id = dict(local_crops)
+    ordered = sorted(visual_to_orig.items(), key=lambda kv: int(kv[0]))
+    remapped_crops = [(vis_id, by_id[orig_id]) for vis_id, orig_id in ordered]
+    remapped_map = {vis_id: outer_map[orig_id] for vis_id, orig_id in ordered}
+    return remapped_crops, remapped_map
 
 
 def shrink_crop_list_if_mosaic_too_tall(
@@ -3191,10 +3356,7 @@ def _process_single_image_core(image_path, yolo_model, provider,
         print("[!] Image file is corrupt or unreadable.")
         return None
 
-    image_signature = (
-        translation_cache.image_signature(img)
-        if translation_cache.is_enabled() else ""
-    )
+    image_signature = translation_cache.image_signature(img)
 
     main_image_pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
     main_draw = ImageDraw.Draw(main_image_pil)
@@ -3301,6 +3463,9 @@ def _process_single_image_core(image_path, yolo_model, provider,
     cached_translations = translation_cache.lookup(
         image_signature, target_language, page_boxes, source_language
     )
+    editor_overrides = editor_store.get_page_overrides(
+        image_signature, target_language, page_boxes, source_language
+    )
     combined_translations = dict(cached_translations)
 
     if cached_translations:
@@ -3320,6 +3485,7 @@ def _process_single_image_core(image_path, yolo_model, provider,
         missing = [
             num for num, _crop in crop_list
             if num not in combined_translations
+            and not (editor_overrides.get(num) or {}).get("text")
         ]
         if missing:
             print(
@@ -3332,7 +3498,11 @@ def _process_single_image_core(image_path, yolo_model, provider,
         # A cached SKIP is a final cached answer (retries happen while that
         # API answer is first received, not on every rerender).
         pending_chunks = [
-            [(num, crop) for num, crop in chunk if num not in combined_translations]
+            [
+                (num, crop) for num, crop in chunk
+                if num not in combined_translations
+                and not (editor_overrides.get(num) or {}).get("text")
+            ]
             for chunk in crop_chunks
         ]
         pending_chunks = [chunk for chunk in pending_chunks if chunk]
@@ -3371,9 +3541,17 @@ def _process_single_image_core(image_path, yolo_model, provider,
             for local_idx, (global_num, _crop) in enumerate(chunk_crops, start=1)
         }
 
-        mosaic_canvas = _build_mosaic(local_crops, max_height=config.MAX_TINGGI_MOSAIK)
+        visual_to_orig = {}
+        mosaic_canvas = _build_mosaic(
+            local_crops,
+            max_height=config.MAX_TINGGI_MOSAIK,
+            id_map_out=visual_to_orig,
+        )
         if mosaic_canvas is None:
             continue
+        local_crops, global_map = _remap_mosaic_crops(
+            local_crops, visual_to_orig, global_map
+        )
 
         print(f"  Translating with {provider.provider_name} ({provider.model_name})...")
         try:
@@ -3421,7 +3599,9 @@ def _process_single_image_core(image_path, yolo_model, provider,
             "bubble sudah tersimpan. Hentikan request berikutnya dan jalankan ulang nanti."
         )
 
-    if not combined_translations:
+    if not combined_translations and not any(
+        (v or {}).get("text") for v in editor_overrides.values()
+    ):
         if render_only:
             print(
                 "  [Render-only] Halaman dilewati: belum ada terjemahan di cache; "
@@ -3441,10 +3621,16 @@ def _process_single_image_core(image_path, yolo_model, provider,
 
     if config.MANUAL_TRANSLATION_OVERRIDE:
         combined_translations.update(config.MANUAL_TRANSLATION_OVERRIDE)
+    editor_layouts = {}
+    if editor_overrides:
+        combined_translations, editor_layouts = editor_store.apply_overrides(
+            combined_translations, editor_overrides
+        )
 
     render_coordinate_map, render_translations, unit_hint_overrides = (
         _prepare_smart_balloon_render(
-            coordinate_map, combined_translations, hint_map, mode_map, kind_map
+            coordinate_map, combined_translations, hint_map, mode_map, kind_map,
+            protected_ids=editor_layouts.keys() if editor_layouts else None,
         )
     )
 
@@ -3457,6 +3643,7 @@ def _process_single_image_core(image_path, yolo_model, provider,
         img_width, img_height, target_language, shape_masks=shape_masks,
         box_modes=mode_map, text_hints=hint_map, box_kinds=kind_map,
         unit_hint_overrides=unit_hint_overrides,
+        layout_overrides=editor_layouts,
     )
     _print_inpaint_cache_summary()
 
@@ -3570,10 +3757,7 @@ def _build_page_entry(img_path, p_idx, yolo_model, sfx_name=None):
         'box_modes': mode_map,
         'text_hints': hint_map,
         'box_kinds': kind_map,
-        'signature': (
-            translation_cache.image_signature(img)
-            if translation_cache.is_enabled() else ""
-        ),
+        'signature': translation_cache.image_signature(img),
         'translations': {},
         'already_done': False,
         'failed': False,
@@ -3991,16 +4175,30 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
         """Reuse cached translations and queue missing bubbles for the API."""
         nonlocal reused_total
         cached_translations = {}
-        if page_entry.get('signature'):
+        page_signature = page_entry.get('signature')
+        if page_signature:
             cached_translations = translation_cache.lookup(
-                page_entry['signature'], target_language, page_entry['boxes'],
+                page_signature, target_language, page_entry['boxes'],
                 source_language,
             )
+        editor_overrides = {}
+        if page_signature:
+            editor_overrides = editor_store.get_page_overrides(
+                page_signature, target_language, page_entry['boxes'],
+                source_language,
+            )
+        page_entry['editor_overrides'] = editor_overrides
         expected_ids = [
             bubble_id for bubble_id, _crop, _box in page_entry['page_crops']
         ]
-        all_cached = all(
-            bubble_id in cached_translations for bubble_id in expected_ids
+        available_ids = set(cached_translations)
+        available_ids.update(
+            key for key, ov in editor_overrides.items()
+            if (ov or {}).get("text")
+        )
+        all_cached = (
+            all(bubble_id in available_ids for bubble_id in expected_ids)
+            and not editor_overrides
         )
 
         if render_only:
@@ -4013,7 +4211,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                 )
             missing = [
                 bubble_id for bubble_id in expected_ids
-                if bubble_id not in cached_translations
+                if bubble_id not in available_ids
             ]
             if missing:
                 print(
@@ -4032,7 +4230,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                 "bubble(s) still need the API."
             )
         for b_idx, crop_pil, box in page_entry['page_crops']:
-            if b_idx in cached_translations:
+            if b_idx in available_ids:
                 continue
             untranslated_crops.append((f"{p_idx}_{b_idx}", crop_pil, p_idx, b_idx, box))
         return cached_translations, expected_ids, all_cached
@@ -4051,7 +4249,11 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
             if skip_indices and global_idx in skip_indices:
                 # Workspace validation already proved this page is complete
                 # and unchanged; skip detection/translation/render entirely.
-                if os.path.exists(expected_output):
+                # Manual editor edits newer than the output still force a
+                # rerender (render-only, 0 API).
+                if os.path.exists(expected_output) and not _editor_render_pending(
+                    img_path, target_language, source_language, expected_output
+                ):
                     final_output_paths[local_idx] = expected_output
                     continue
             output_exists = os.path.exists(expected_output)
@@ -4295,9 +4497,17 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                     local_crops_for_mosaic.append((local_id_str, crop_pil))
                     id_mapping[local_id_str] = (p_idx, b_idx)
 
-                mosaic_canvas = _build_mosaic(local_crops_for_mosaic, max_height=config.MAX_TINGGI_MOSAIK)
+                visual_to_orig = {}
+                mosaic_canvas = _build_mosaic(
+                    local_crops_for_mosaic,
+                    max_height=config.MAX_TINGGI_MOSAIK,
+                    id_map_out=visual_to_orig,
+                )
                 if mosaic_canvas is None:
                     return
+                local_crops_for_mosaic, id_mapping = _remap_mosaic_crops(
+                    local_crops_for_mosaic, visual_to_orig, id_mapping
+                )
 
                 with print_lock:
                     print(
@@ -4415,6 +4625,12 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
 
             if config.MANUAL_TRANSLATION_OVERRIDE:
                 translations.update(config.MANUAL_TRANSLATION_OVERRIDE)
+            editor_overrides = page.get('editor_overrides') or {}
+            editor_layouts = {}
+            if editor_overrides:
+                translations, editor_layouts = editor_store.apply_overrides(
+                    translations, editor_overrides
+                )
 
             # Kuota habis / dibatalkan di tengah jalan: halaman yang sudah
             # dideteksi tetapi belum mendapat satu pun terjemahan tidak boleh
@@ -4462,6 +4678,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                         page.get('text_hints') or {},
                         page.get('box_modes') or {},
                         page.get('box_kinds') or {},
+                        protected_ids=editor_layouts.keys() if editor_layouts else None,
                     )
                 )
                 _composite_translations(
@@ -4472,6 +4689,7 @@ def _process_image_batch_chunk(image_paths, yolo_model, provider,
                     text_hints=page.get('text_hints'),
                     box_kinds=page.get('box_kinds'),
                     unit_hint_overrides=unit_hint_overrides,
+                    layout_overrides=editor_layouts,
                 )
 
                 if group is not None:

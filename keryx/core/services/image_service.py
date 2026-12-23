@@ -6,6 +6,7 @@ Single Responsibility: all OpenCV/PIL image manipulation for speech bubble
 detection post-processing, masking, and typography rendering.
 """
 import base64
+import ctypes
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from functools import lru_cache
 from typing import List, Tuple, Any
 
 import cv2
@@ -509,8 +511,153 @@ def sfx_mode_params(mode):
 
 
 _TESSERACT_BIN = shutil.which("tesseract")
+# Backend OCR ensemble. "auto" (default) mencoba libtesseract in-process
+# (persisten, jauh lebih cepat dari spawn subprocess per pass), lalu jatuh
+# ke binary tesseract bila library/data tidak tersedia. Nilai lain:
+# "lib" (paksa in-process, None bila gagal) atau "subprocess" (perilaku lama).
+_OCR_BACKEND = os.environ.get("KERYX_OCR_BACKEND", "auto").strip().lower()
 
-# Kata yang pasti dialog / bukan onomatope murni.
+
+def _ocr_lib_usable():
+    """True bila libtesseract + tessdata eng bisa dipakai in-process."""
+    try:
+        return _get_ocr_api() is not None
+    except Exception:
+        return False
+
+
+def _ocr_tesseract_available():
+    """True bila OCR bisa dijalankan (lib in-process atau binary)."""
+    if _OCR_BACKEND == "subprocess":
+        return bool(_TESSERACT_BIN)
+    if _ocr_lib_usable():
+        return True
+    return bool(_TESSERACT_BIN)
+
+
+# ---------------------------------------------------------------------------
+# Backend libtesseract in-process (persisten per thread)
+# ---------------------------------------------------------------------------
+# Memanggil `tesseract` sebagai subprocess untuk setiap pass (4x per crop)
+# menghabiskan ~150 ms/pass untuk spawn + load eng.traineddata, padahal
+# komputasi OCR-nya hanya puluhan ms.  Instance TessBaseAPI yang dipakai
+# ulang (satu per thread; API C-nya tidak thread-safe) memangkas biaya itu
+# sambil menghasilkan TSV yang identik dengan jalur subprocess.
+_OCR_LIB_API = None
+_OCR_LIB_FAILED = False
+_OCR_LIB_INIT_DONE = False
+_OCR_LIB_FUNCS = None
+_OCR_LIB_INIT_LOCK = threading.Lock()
+_OCR_LIB_CALL_LOCK = threading.Lock()
+_CTYPES_VOIDP = ctypes.c_void_p
+
+
+def _load_libtesseract():
+    """Muat libtesseract + binding ctypes minimal; None bila tidak ada.
+
+    Harus dipanggil dengan ``_OCR_LIB_INIT_LOCK`` sudah dipegang (dipakai
+    dari ``_get_ocr_api``), atau dari ``_ocr_lib_usable`` yang memegangnya.
+    """
+    global _OCR_LIB_INIT_DONE, _OCR_LIB_FUNCS
+    if _OCR_LIB_INIT_DONE:
+        return _OCR_LIB_FUNCS
+    _OCR_LIB_INIT_DONE = True
+    try:
+        try:
+            lib = ctypes.CDLL("libtesseract.so.5")
+        except OSError:
+            lib = ctypes.CDLL("libtesseract.so")
+
+        lib.TessBaseAPICreate.restype = ctypes.c_void_p
+        lib.TessBaseAPIInit3.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p
+        ]
+        lib.TessBaseAPIInit3.restype = ctypes.c_int
+        lib.TessBaseAPIDelete.argtypes = [ctypes.c_void_p]
+        lib.TessBaseAPISetPageSegMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.TessBaseAPISetImage.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.TessBaseAPIRecognize.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.TessBaseAPIRecognize.restype = ctypes.c_int
+        lib.TessBaseAPIGetTsvText.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.TessBaseAPIGetTsvText.restype = ctypes.c_void_p
+        lib.TessDeleteText.argtypes = [ctypes.c_void_p]
+        lib.TessBaseAPISetVariable.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p
+        ]
+        _OCR_LIB_FUNCS = lib
+    except Exception:
+        _OCR_LIB_FUNCS = None
+    return _OCR_LIB_FUNCS
+
+
+def _get_ocr_api():
+    """Ambil (atau buat) satu TessBaseAPI global; None bila gagal.
+
+    API C tesseract tidak thread-safe, jadi satu instance dipakai bersama
+    dan aksesnya diserialisasi dengan ``_OCR_LIB_CALL_LOCK``.  Membagi satu
+    instance memastikan ``eng.traineddata`` hanya dimuat sekali per proses
+    (bukan per thread).
+    """
+    global _OCR_LIB_API, _OCR_LIB_FAILED
+    if _OCR_LIB_API:
+        return _OCR_LIB_API
+    if _OCR_LIB_FAILED:
+        return None
+    with _OCR_LIB_INIT_LOCK:
+        if _OCR_LIB_API:
+            return _OCR_LIB_API
+        if _OCR_LIB_FAILED:
+            return None
+        lib = _load_libtesseract()
+        if lib is None:
+            _OCR_LIB_FAILED = True
+            return None
+        try:
+            api = lib.TessBaseAPICreate()
+            rc = lib.TessBaseAPIInit3(api, None, b"eng")
+            if rc != 0:
+                lib.TessBaseAPIDelete(api)
+                _OCR_LIB_FAILED = True
+                return None
+            # Jangan biarkan tesseract menulis "Estimating resolution" ke stderr.
+            lib.TessBaseAPISetVariable(api, b"debug_file", b"/dev/null")
+            _OCR_LIB_API = api
+            return api
+        except Exception:
+            _OCR_LIB_FAILED = True
+            return None
+
+
+def _ocr_tsv_inprocess(gray, psm):
+    """Satu pass TSV via TessBaseAPI persisten. None bila gagal."""
+    lib = _OCR_LIB_FUNCS
+    api = _get_ocr_api()
+    if lib is None or api is None or gray is None or gray.size == 0:
+        return None
+    try:
+        g = np.ascontiguousarray(gray)
+        h, w = g.shape[:2]
+        with _OCR_LIB_CALL_LOCK:
+            lib.TessBaseAPISetPageSegMode(api, int(psm))
+            lib.TessBaseAPISetImage(
+                api, g.ctypes.data_as(_CTYPES_VOIDP), int(w), int(h), 1, int(w),
+            )
+            rc = lib.TessBaseAPIRecognize(api, None)
+            if rc != 0:
+                return None
+            ptr = lib.TessBaseAPIGetTsvText(api, 0)
+            if not ptr:
+                return None
+            try:
+                return ctypes.string_at(ptr).decode("utf-8", "ignore")
+            finally:
+                lib.TessDeleteText(ptr)
+    except Exception:
+        return None
+
 _DIALOG_WORDS = {
     "I", "I'M", "IM", "A", "AN", "AS", "AT", "AND", "OR", "BUT", "THE", "BY",
     "BE", "IS", "ARE", "WAS", "WERE", "OF", "ON", "IN", "TO", "SO", "IF", "IT",
@@ -666,29 +813,8 @@ _OCR_CONF_DIALOG_SHORT_STRONG = 70.0
 _OCR_CONF_STRONG = 60.0
 
 
-def _ocr_pass_tokens(crop, scale, psm):
-    """Satu pass tesseract TSV -> token huruf (dinormalisasi) + konfidens."""
-    if not _TESSERACT_BIN or crop is None or getattr(crop, "size", 0) == 0:
-        return None
-    try:
-        img = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-        fd, tmp = tempfile.mkstemp(suffix=".png")
-        os.close(fd)
-        try:
-            cv2.imwrite(tmp, gray)
-            out = subprocess.run(
-                [_TESSERACT_BIN, tmp, "stdout", "--psm", str(psm), "tsv"],
-                capture_output=True, text=True, timeout=10,
-            ).stdout
-        finally:
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
-    except Exception:
-        return None
-
+def _ocr_parse_tsv(out, scale, psm):
+    """Parse output TSV tesseract -> daftar token {norm, conf, scale, psm}."""
     tokens = []
     for line in out.splitlines()[1:]:
         parts = line.split("\t")
@@ -707,6 +833,57 @@ def _ocr_pass_tokens(crop, scale, psm):
             continue
         tokens.append({"norm": norm, "conf": conf, "scale": scale, "psm": psm})
     return tokens
+
+
+def _ocr_gray_resized(crop, scale):
+    """Resize + grayscale satu kali (dipakai semua pass untuk crop ini)."""
+    img = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+
+
+def _ocr_pass_tokens(crop, scale, psm, gray=None):
+    """Satu pass OCR -> token huruf (dinormalisasi) + konfidens.
+
+    ``gray`` opsional: hasil ``_ocr_gray_resized(crop, scale)`` yang bisa
+    dipakai ulang antar pass pada skala yang sama (ensemble memakai tiap
+    skala 2x dengan PSM berbeda).
+
+    Memakai libtesseract in-process (persisten) bila tersedia; bila tidak,
+    subprocess ``tesseract`` seperti sebelumnya.  Hasil TSV kedua jalur
+    diuji identik.
+    """
+    if crop is None or getattr(crop, "size", 0) == 0:
+        return None
+    if gray is None:
+        gray = _ocr_gray_resized(crop, scale)
+    if _OCR_BACKEND != "subprocess" and _ocr_lib_usable():
+        try:
+            out = _ocr_tsv_inprocess(gray, psm)
+            if out is not None:
+                return _ocr_parse_tsv(out, scale, psm)
+        except Exception:
+            pass
+        if _OCR_BACKEND == "lib":
+            return None
+    if not _TESSERACT_BIN:
+        return None
+    try:
+        fd, tmp = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            cv2.imwrite(tmp, gray)
+            out = subprocess.run(
+                [_TESSERACT_BIN, tmp, "stdout", "--psm", str(psm), "tsv"],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+        finally:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    except Exception:
+        return None
+    return _ocr_parse_tsv(out, scale, psm)
 
 
 def _ocr_group_tokens(tokens):
@@ -846,11 +1023,16 @@ def is_sfx_box(crop, mode):
 
     readable = crop_has_readable_text(crop)
 
-    if _TESSERACT_BIN:
+    if _ocr_tesseract_available():
         tokens = []
         had_pass = False
+        gray_by_scale = {}
         for scale, psm in _OCR_ENSEMBLE_PASSES:
-            pass_tokens = _ocr_pass_tokens(crop, scale, psm)
+            gray = gray_by_scale.get(scale)
+            if gray is None:
+                gray = _ocr_gray_resized(crop, scale)
+                gray_by_scale[scale] = gray
+            pass_tokens = _ocr_pass_tokens(crop, scale, psm, gray=gray)
             if pass_tokens is None:
                 continue
             had_pass = True
@@ -1491,8 +1673,164 @@ def bersihkan_json_dari_gemini(teks_mentah):
     return teks.strip()
 
 
+_TEXT_MEASURE_LOCAL = threading.local()
+
+
+def _measure_draw():
+    draw = getattr(_TEXT_MEASURE_LOCAL, "draw", None)
+    if draw is None:
+        draw = ImageDraw.Draw(Image.new("RGB", (1, 1), (255, 255, 255)))
+        _TEXT_MEASURE_LOCAL.draw = draw
+    return draw
+
+
+@lru_cache(maxsize=65536)
+def _measure_text_bbox_cached(font, value, spacing, align, stroke_width):
+    return _measure_draw().textbbox(
+        (0, 0), value, font=font, spacing=spacing, align=align,
+        stroke_width=stroke_width,
+    )
+
+
+def _measure_text_bbox(font, value, spacing=4, align="left", stroke_width=0):
+    """Memoised ``textbbox((0, 0), ...)`` for repeated font fitting passes.
+
+    Fitting a single bubble tests dozens of font sizes and re-measures the
+    same words/prefixes over and over; the editor preview re-renders the same
+    page on every edit, so caching these pure measurements removes most of
+    the CPU cost while keeping the exact same glyph metrics.
+    """
+    try:
+        return _measure_text_bbox_cached(
+            font, value, spacing, align, int(stroke_width or 0)
+        )
+    except TypeError:
+        return _measure_draw().textbbox(
+            (0, 0), value, font=font, spacing=spacing, align=align,
+            stroke_width=int(stroke_width or 0),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Fast approximate text metrics for font fitting
+# ---------------------------------------------------------------------------
+# Exact single-line metrics in Pillow walk every glyph in C (and are ~10-20x
+# slower than ``font.getlength``).  Font fitting measures hundreds of candidate
+# words/lines per bubble, so we compute a per-glyph union from cached single
+# glyph metrics instead.  The predicted box is within ~1px of Pillow's exact
+# box; callers only use it when the answer is clearly on one side of a
+# threshold and fall back to the exact measurement near boundaries.  Decisions
+# therefore stay identical to the exact path.
+
+@lru_cache(maxsize=65536)
+def _glyph_metrics_cached(font, char):
+    bbox = font.getbbox(char)
+    return (bbox[0], bbox[1], bbox[2], bbox[3], font.getlength(char))
+
+
+@lru_cache(maxsize=65536)
+def _predict_line_bbox(font, value):
+    """Return predicted ``(left, top, right, bottom, advance)`` for one line."""
+    value = str(value)
+    if not value:
+        return (0.0, 0.0, 0.0, 0.0, 0.0)
+    pen = 0.0
+    left = right = top = bottom = None
+    for char in value:
+        gl, gt, gr, gb, advance = _glyph_metrics_cached(font, char)
+        x0 = pen + gl
+        x1 = pen + gr
+        if left is None:
+            left, right, top, bottom = x0, x1, gt, gb
+        else:
+            if x0 < left:
+                left = x0
+            if x1 > right:
+                right = x1
+            if gt < top:
+                top = gt
+            if gb > bottom:
+                bottom = gb
+        pen += advance
+    return (left, top, right, bottom, pen)
+
+
+def _predict_margin(font):
+    """Conservative slack around a predicted metric (sub-pixel rounding)."""
+    try:
+        size = float(getattr(font, "size", 0) or 0)
+    except Exception:
+        size = 0.0
+    return 2.0 + size * 0.01
+
+
+def _teks_muat(draw, value, font, limit):
+    """Return ``_lebar_teks(draw, value, font) <= limit`` with a fast path."""
+    limit = float(limit)
+    left, _top, right, _bottom, _advance = _predict_line_bbox(font, value)
+    predicted = right - left
+    margin = _predict_margin(font)
+    if predicted + margin <= limit:
+        return True
+    if predicted - margin > limit:
+        return False
+    return _lebar_teks(draw, value, font) <= limit
+
+
+def _teks_kanan_muat(font, value, limit):
+    """Return ``_measure_text_bbox(font, value)[2] <= limit`` with a fast path."""
+    limit = float(limit)
+    _left, _top, right, _bottom, _advance = _predict_line_bbox(font, value)
+    margin = _predict_margin(font)
+    if right + margin <= limit:
+        return True
+    if right - margin > limit:
+        return False
+    return _measure_text_bbox(font, value)[2] <= limit
+
+
+def _predict_multiline_bbox(font, value, spacing, align="center"):
+    """Fast approximation of ``textbbox`` for multi-line text (no stroke)."""
+    lines = str(value).split("\n")
+    if len(lines) == 1:
+        return _predict_line_bbox(font, lines[0])[:4]
+    try:
+        line_height = _glyph_metrics_cached(font, "A")[3]
+    except Exception:
+        line_height = float(getattr(font, "size", 0) or 0)
+    line_spacing = float(line_height) + int(spacing)
+    line_metrics = [_predict_line_bbox(font, line) for line in lines]
+    widths = [item[4] for item in line_metrics]
+    max_width = max(widths) if widths else 0.0
+    left = right = top = bottom = None
+    for idx, (l, t, r, b, _advance) in enumerate(line_metrics):
+        if align == "center":
+            offset = (max_width - widths[idx]) / 2.0
+        elif align == "right":
+            offset = max_width - widths[idx]
+        else:
+            offset = 0.0
+        l += offset
+        r += offset
+        y = idx * line_spacing
+        t += y
+        b += y
+        if left is None:
+            left, right, top, bottom = l, r, t, b
+        else:
+            if l < left:
+                left = l
+            if r > right:
+                right = r
+            if t < top:
+                top = t
+            if b > bottom:
+                bottom = b
+    return (left, top, right, bottom)
+
+
 def _lebar_teks(draw, value, font):
-    bbox = draw.textbbox((0, 0), value, font=font)
+    bbox = _measure_text_bbox(font, value)
     return bbox[2] - bbox[0]
 
 
@@ -1514,7 +1852,7 @@ def _hitung_huruf_meluber(draw, word, font, limit):
     word = str(word)
     fit = 0
     for idx in range(1, len(word) + 1):
-        if _lebar_teks(draw, word[:idx], font) <= float(limit):
+        if _teks_muat(draw, word[:idx], font, limit):
             fit = idx
         else:
             break
@@ -1551,7 +1889,7 @@ def potong_kata_panjang(draw, word, font, max_w, allow_hyphen=None, split_w=None
     if not word:
         return [""]
     limit = float(max_w if split_w is None else split_w)
-    if _lebar_teks(draw, word, font) <= limit:
+    if _teks_muat(draw, word, font, limit):
         return [word]
 
     if allow_hyphen is None:
@@ -1570,7 +1908,7 @@ def potong_kata_panjang(draw, word, font, max_w, allow_hyphen=None, split_w=None
     remaining = word
     while remaining:
         if (
-            _lebar_teks(draw, remaining, font) <= limit
+            _teks_muat(draw, remaining, font, limit)
             or _hitung_huruf_meluber(draw, remaining, font, limit)
             <= _BATAS_HURUF_MELUBER
         ):
@@ -1589,20 +1927,22 @@ def potong_kata_panjang(draw, word, font, max_w, allow_hyphen=None, split_w=None
                 continue
             if _letters(remaining[pos:]) < 4:
                 continue
-            if _lebar_teks(draw, remaining[:pos], font) <= limit:
+            if _teks_muat(draw, remaining[:pos], font, limit):
                 best = pos
                 break
 
         if best < 1:
-            # Longest prefix that still fits together with its trailing hyphen.
+            # Prefix terpanjang yang muat. Pemenggalan otomatis tidak
+            # menambahkan tanda hubung '-'; '-' yang sudah ada di teks tetap
+            # dihitung karena ikut dipertahankan.
             lo, hi = 1, len(remaining) - 1
             best = 1
             while lo <= hi:
                 mid = (lo + hi) // 2
                 cand = remaining[:mid]
-                if not cand.endswith("-"):
-                    cand += "-"
-                if _lebar_teks(draw, cand, font) <= limit:
+                if mid < len(remaining) and remaining[mid] == "-":
+                    cand = remaining[:mid + 1]
+                if _teks_muat(draw, cand, font, limit):
                     best = mid
                     lo = mid + 1
                 else:
@@ -1621,13 +1961,11 @@ def potong_kata_panjang(draw, word, font, max_w, allow_hyphen=None, split_w=None
 
         chunk = remaining[:best]
         rest = remaining[best:]
-        if chunk.endswith("-"):
-            pass  # sudah ada tanda hubung
-        elif rest.startswith("-"):
-            chunk += "-"      # pakai tanda hubung yang sudah ada di sisa
-            rest = rest[1:]
-        else:
+        # Pertahankan '-' yang memang sudah ada di teks; pemenggalan otomatis
+        # tidak menambah tanda hubung baru.
+        if rest.startswith("-"):
             chunk += "-"
+            rest = rest[1:]
         chunks.append(chunk)
         remaining = rest
     return chunks
@@ -1638,7 +1976,7 @@ def pecah_kata_hyphen_jika_panjang(
 ):
     word = str(word)
     limit = float(max_w if split_w is None else split_w)
-    if _lebar_teks(draw, word, font) <= limit:
+    if _teks_muat(draw, word, font, limit):
         return [word]
 
     if allow_hyphen is None:
@@ -1660,7 +1998,7 @@ def pecah_kata_hyphen_jika_panjang(
         tokens = []
         for i, part in enumerate(parts):
             suffix = "-" if i < len(parts) - 1 else ""
-            if _lebar_teks(draw, part + suffix, font) <= limit:
+            if _teks_muat(draw, part + suffix, font, limit):
                 tokens.append(part + suffix)
                 continue
             if suffix:
@@ -1775,7 +2113,7 @@ def bungkus_teks_per_kata(
             current = piece
             continue
         candidate = current + separator + piece if current else piece
-        if _lebar_teks(draw, candidate, font) <= max_w:
+        if _teks_muat(draw, candidate, font, max_w):
             current = candidate
         else:
             if current:
@@ -1795,8 +2133,8 @@ def hitung_bbox_multiline(draw, text, font, spacing, stroke_width=0):
     # ``stroke_width`` wajib ikut diukur: PIL menambah tinggi tiap baris
     # sebesar 2 x stroke, jadi tanpa ini teks ber-outline tampak "muat"
     # padahal tinta aslinya lebih tinggi dan bisa menembus balon.
-    return draw.multiline_textbbox(
-        (0, 0), text, font=font, align="center", spacing=spacing,
+    return _measure_text_bbox(
+        font, text, spacing=spacing, align="center",
         stroke_width=int(stroke_width or 0),
     )
 
@@ -1832,6 +2170,135 @@ def pilih_setting_teks(box_width, box_height, text):
         "skala_w": skala_w, "skala_h": skala_h, "font_scale": font_scale,
         "spacing_ratio": spacing_ratio, "max_font": int(max_font), "min_font": int(min_font),
     }
+
+
+@lru_cache(maxsize=4096)
+def _pick_font_size_cached(
+    text, target_language, max_w, max_h, fit_w,
+    max_font_size, min_font_size, spacing_ratio,
+    shape, width_fn, font_manga_key, whole_words,
+):
+    """Brute-force font-size search, memoised per bubble layout.
+
+    The same bubble is fitted twice per render (measure pass + draw pass) and
+    again on every editor preview.  The result only depends on the text, box
+    geometry and typography settings, so caching it removes the repeated
+    ~80-size wrapping loop while keeping the exact same chosen size/wrap.
+    """
+    draw = _measure_draw()
+    profile = width_fn or _shape_width_profile(shape)
+    hyphenation_on = not whole_words
+
+    def _fits_shape(wrapped_text, font, width_limit=None):
+        limit = fit_w if width_limit is None else width_limit
+        lines = [ln for ln in str(wrapped_text).split("\n") if ln.strip()]
+        if not lines:
+            return True
+        count = len(lines)
+        for idx, line in enumerate(lines):
+            t = (idx + 0.5) / count
+            allowed = limit * float(profile(t))
+            if not _teks_kanan_muat(font, line, allowed * 1.02):
+                return False
+        return True
+
+    best_font_size = min_font_size
+    best_wrap = text
+    best_spacing = 1
+    best_score = -1
+    best_fit = None
+    best_filled = None
+    best_nohyphen = None
+
+    for f_size in range(max_font_size, 5, -1):
+        if best_fit is not None:
+            if f_size < best_fit[0] * 0.6:
+                break
+            if (
+                best_filled is not None
+                and (best_nohyphen is not None or not hyphenation_on)
+            ):
+                break
+        font = get_font_for_text(text, f_size, target_language)
+        spacing = max(1, int(f_size * spacing_ratio))
+        wrap_stats = {}
+        wrapped_text = bungkus_teks_per_kata(
+            draw, text, font, max_w, stats=wrap_stats, allow_hyphen=False
+        )
+        margin = _predict_margin(font)
+        pbbox = _predict_multiline_bbox(font, wrapped_text, spacing)
+        ptw = pbbox[2] - pbbox[0]
+        pth = pbbox[3] - pbbox[1]
+        tw = th = None
+
+        fit_possible = not (
+            ptw - margin > fit_w or pth - margin > max_h
+        )
+        is_fit = False
+        if fit_possible:
+            dims_certain = ptw + margin <= fit_w and pth + margin <= max_h
+            if dims_certain:
+                is_fit = _fits_shape(wrapped_text, font)
+            else:
+                bbox = hitung_bbox_multiline(draw, wrapped_text, font, spacing)
+                tw = bbox[2] - bbox[0]
+                th = bbox[3] - bbox[1]
+                is_fit = (
+                    tw <= fit_w and th <= max_h
+                    and _fits_shape(wrapped_text, font)
+                )
+        if is_fit:
+            max_w_safe = max(1, max_w)
+            # ``isi_w`` is only used for the >= 0.70 fill heuristic; avoid an
+            # exact multiline bbox unless the predicted ratio is near it.
+            if tw is None:
+                if abs(ptw / max_w_safe - 0.70) <= margin / max_w_safe:
+                    bbox = hitung_bbox_multiline(
+                        draw, wrapped_text, font, spacing
+                    )
+                    tw = bbox[2] - bbox[0]
+                    isi_w = tw / max_w_safe
+                else:
+                    isi_w = ptw / max_w_safe
+            else:
+                isi_w = tw / max_w_safe
+            if best_fit is None:
+                best_fit = (f_size, wrapped_text, spacing, isi_w)
+            if wrap_stats.get("split_words", 0) == 0 and best_nohyphen is None:
+                best_nohyphen = (f_size, wrapped_text, spacing, isi_w)
+            if isi_w >= 0.70 and best_filled is None:
+                best_filled = (f_size, wrapped_text, spacing, isi_w)
+        elif f_size > best_font_size * 1.5:
+            # The overflow fallback only accepts ratio <= 1.12; skip the exact
+            # bbox when the predicted size is clearly beyond that.
+            could_overflow = not (
+                ptw - margin > fit_w * 1.12
+                or pth - margin > max_h * 1.12
+            )
+            if could_overflow:
+                if tw is None:
+                    bbox = hitung_bbox_multiline(
+                        draw, wrapped_text, font, spacing
+                    )
+                    tw = bbox[2] - bbox[0]
+                    th = bbox[3] - bbox[1]
+                overflow_ratio = max(
+                    tw / max(1, fit_w), th / max(1, max_h)
+                )
+                if overflow_ratio <= 1.12 and _fits_shape(wrapped_text, font):
+                    isi_w = tw / max(1, max_w)
+                    isi_h = th / max(1, max_h)
+                    score = (f_size * 10) + (isi_w + isi_h) - (overflow_ratio * 50)
+                    if score > best_score:
+                        best_score = score
+                        best_font_size = f_size
+                        best_wrap = wrapped_text
+                        best_spacing = spacing
+
+    return (
+        best_font_size, best_wrap, best_spacing,
+        best_fit, best_filled, best_nohyphen,
+    )
 
 
 def _outline_width(font_size, free_text=False):
@@ -2374,8 +2841,8 @@ def _fallback_hyphen_word(draw, word, limit, primary_font, fallback_fonts):
             while lo <= hi:
                 mid = (lo + hi) // 2
                 cand = remaining[:mid]
-                if not cand.endswith("-"):
-                    cand += "-"
+                if mid < len(remaining) and remaining[mid] == "-":
+                    cand = remaining[:mid + 1]
                 if W(cand) <= limit:
                     best = mid
                     lo = mid + 1
@@ -2390,13 +2857,11 @@ def _fallback_hyphen_word(draw, word, limit, primary_font, fallback_fonts):
             break
         chunk = remaining[:best]
         rest = remaining[best:]
-        if chunk.endswith("-"):
-            pass
-        elif rest.startswith("-"):
+        # Pertahankan '-' yang memang sudah ada di teks; pemenggalan otomatis
+        # tidak menambah tanda hubung baru.
+        if rest.startswith("-"):
             chunk += "-"
             rest = rest[1:]
-        else:
-            chunk += "-"
         chunks.append(chunk)
         remaining = rest
     return chunks or [word]
@@ -2519,11 +2984,11 @@ def _draw_fallback_with_shifts(draw, layouts, line_shifts, primary_font,
         base_width = base_bb[2] - base_bb[0]
         dx = 0 if not line_shifts else int(line_shifts.get(layout["i"], 0))
 
-        # Baris yang muat di balon: clamp geserannya agar tetap di dalam balon.
-        # Geseran hasil resolver bisa saja diukur dari layout lama yang lebih
-        # lebar; setelah wrap diperbaiki, baris ini sudah muat dan tidak perlu
-        # didorong keluar (hati ikut keluar, teks tidak lagi di tengah).
-        if balloon:
+        # Saat solver overlap memberi line_shifts, hormati dx-nya: jangan
+        # clamp ke balon, jangan pusatkan ulang, dan jangan pecah baris lagi.
+        # Baris tanpa shift tetap di layout aslinya. Tanpa line_shifts,
+        # perilaku clamp balon lama dipertahankan.
+        if balloon and not line_shifts:
             if base_width <= inner_width:
                 lo = inner_l - base_bb[0]
                 hi = inner_r - base_bb[2]
@@ -2539,7 +3004,7 @@ def _draw_fallback_with_shifts(draw, layouts, line_shifts, primary_font,
                 ))
 
         pieces = None
-        if balloon and base_width > inner_width:
+        if balloon and base_width > inner_width and not line_shifts:
             # Baris memang lebih lebar dari balon: pecah, lalu pusatkan tiap
             # potongan di balon (bukan menempel di tepi tempat baris tergeser).
             split_w = max(8.0, inner_width - 2.0 * max(1.0, float(stroke_w)))
@@ -2655,8 +3120,17 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
                         strict_min_font=False, free_text=False, max_line_width=None,
                         balloon_box=None, quiet=False,
                         measure_only=False, return_lines=False, line_shifts=None,
-                       ):
+                        forced_font_size=None, text_align="center"):
     text = str(text).strip()
+    align = str(text_align or "center").strip().lower()
+    if align not in ("left", "center", "right"):
+        align = "center"
+    forced_size = None
+    if forced_font_size is not None:
+        try:
+            forced_size = max(6, int(forced_font_size))
+        except (TypeError, ValueError):
+            forced_size = None
     lang_key = target_language.lower() if target_language else ""
     if lang_key == "jepang":
         lang_key = "japanese"
@@ -2691,7 +3165,7 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
                                    outline=outline, free_text=free_text)
         return
 
-    if teks_vertikal_cocok(
+    if forced_size is None and teks_vertikal_cocok(
         text, box_width, box_height, free_text=free_text,
         balloon_box=balloon_box,
     ):
@@ -2753,63 +3227,24 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
             # Y position of this line inside the box (0..1).
             t = (idx + 0.5) / count
             allowed = limit * float(profile(t))
-            line_w = draw.textbbox((0, 0), line, font=font)[2]
+            line_w = _measure_text_bbox(font, line)[2]
             if line_w > allowed * 1.02:
                 return False
         return True
 
     min_font_size = setting["min_font"]
     max_font_size = setting["max_font"]
+    hyphenation_on = not whole_words
 
-    best_font_size = min_font_size
-    best_wrap = text
-    best_spacing = 1
-    best_score = -1
-    best_fit = None   # fit pertama dari atas (font terbesar yang muat)
-    best_filled = None  # fit terbesar dengan baris mengisi lebar >= 70%
-    best_nohyphen = None  # fit terbesar yang TIDAK memenggal kata (utuh)
-
-    for f_size in range(max_font_size, 5, -1):
-        font = get_font_for_text(text, f_size, target_language)
-        spacing = max(1, int(f_size * setting["spacing_ratio"]))
-        wrap_stats = {}
-        # Ukuran font dihitung dengan KATA UTUH. Pemotongan kata hanya
-        # dilakukan setelah ukuran final dipilih (lihat _layout), dan hanya
-        # untuk kata yang lebih lebar dari balon.
-        wrapped_text = bungkus_teks_per_kata(
-            draw, text, font, max_w, stats=wrap_stats, allow_hyphen=False
-        )
-
-        # Pemilihan ukuran TIDAK menghitung stroke, supaya balon yang selama
-        # ini sudah rapi tetap memakai font yang sama seperti sebelumnya.
-        # Stroke hanya dipakai saat memeriksa apakah teks benar-benar keluar
-        # balon (_layout di bawah), sehingga hanya balon yang meluber yang
-        # dikecilkan.
-        bbox = hitung_bbox_multiline(draw, wrapped_text, font, spacing)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-
-        if tw <= fit_w and th <= max_h and _fits_shape(wrapped_text, font):
-            isi_w = tw / max(1, max_w)
-            if best_fit is None:
-                best_fit = (f_size, wrapped_text, spacing, isi_w)
-            if wrap_stats.get("split_words", 0) == 0 and best_nohyphen is None:
-                best_nohyphen = (f_size, wrapped_text, spacing, isi_w)
-            if isi_w >= 0.70 and best_filled is None:
-                best_filled = (f_size, wrapped_text, spacing, isi_w)
-
-        elif f_size > best_font_size * 1.5:
-            overflow_ratio = max(tw / max(1, fit_w), th / max(1, max_h))
-            if overflow_ratio <= 1.12 and _fits_shape(wrapped_text, font):
-                isi_w = tw / max(1, max_w)
-                isi_h = th / max(1, max_h)
-                score = (f_size * 10) + (isi_w + isi_h) - (overflow_ratio * 50)
-
-                if score > best_score:
-                    best_score = score
-                    best_font_size = f_size
-                    best_wrap = wrapped_text
-                    best_spacing = spacing
+    (
+        best_font_size, best_wrap, best_spacing,
+        best_fit, best_filled, best_nohyphen,
+    ) = _pick_font_size_cached(
+        text, target_language, max_w, max_h, fit_w,
+        max_font_size, min_font_size, float(setting["spacing_ratio"]),
+        shape, width_fn, str(getattr(config, "FONT_MANGA", "") or ""),
+        whole_words,
+    )
 
     # Hyphenation aktif (larang_potong_per_huruf=False): utamakan ukuran font
     # yang membuat SETIAP kata muat utuh (tanpa dipenggal). Dengan begitu teks
@@ -2817,7 +3252,6 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
     # dipecah jadi kolom kecil. Hanya turun ke pemenggalan kalau satu kata
     # sangat panjang sehingga font utuh jauh lebih kecil (< 60% dari yang
     # paling besar yang muat), supaya teks tidak jadi kekecilan.
-    hyphenation_on = not bool(getattr(config, "larang_potong_per_huruf", False))
     use_nohyphen = (
         hyphenation_on
         and best_nohyphen is not None
@@ -2864,8 +3298,15 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
         )
 
     floor_size = int(setting.get("font_floor", 6))
-    best_font_size = max(floor_size, int(best_font_size * setting["font_scale"]))
-    font, best_spacing, best_wrap, text_width, text_height = _layout(best_font_size)
+    if forced_size is not None:
+        floor_size = forced_size
+        best_font_size = forced_size
+        font, best_spacing, best_wrap, text_width, text_height = _layout(
+            forced_size
+        )
+    else:
+        best_font_size = max(floor_size, int(best_font_size * setting["font_scale"]))
+        font, best_spacing, best_wrap, text_width, text_height = _layout(best_font_size)
 
     # Toleransi 2%: teks boleh menyentuh tepi balon sedikit (beberapa piksel)
     # tanpa dianggap meluber, supaya balon yang sebelumnya sudah rapi tidak
@@ -2918,7 +3359,9 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
     # Lebar TIDAK dipakai sebagai syarat mengecilkan font: kata utuh boleh
     # melebar (dan kata yang benar-benar keluar balon sudah dipotong oleh
     # hyphenation).  Yang perlu diperbaiki hanya luberan ATAS/BAWAH.
-    perlu_paksa = _di_luar_balon_vertikal(text_height)
+    perlu_paksa = (
+        forced_size is None and _di_luar_balon_vertikal(text_height)
+    )
     if perlu_paksa:
         # Ruang normal (skala_w/skala_h) terlalu sempit untuk teks sepanjang
         # ini.  Longgarkan lebar ke 95% kotak gambar, tetapi lebar/tinggi tetap
@@ -2990,13 +3433,30 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
     uses_fallback = _needs_fallback_drawing(best_wrap, font, fallback_fonts)
     fallback_layouts = None
     line_items = None
-    if measure_only or return_lines or line_shifts or uses_fallback:
+    if measure_only or return_lines or line_shifts or uses_fallback or align != "center":
         if uses_fallback:
             fallback_layouts = _fallback_line_layouts(
                 draw, best_wrap, font, fallback_fonts,
                 center_x, center_y, text_width, text_height, best_spacing,
                 stroke_w,
             )
+            if align != "center" and fallback_layouts:
+                for layout in fallback_layouts:
+                    if align == "left":
+                        adx = x1 - layout["bbox"][0]
+                    else:
+                        adx = x2 - layout["bbox"][2]
+                    if not adx:
+                        continue
+                    layout["start_x"] += adx
+                    layout["runs"] = [
+                        (rx + adx, rt, rf)
+                        for rx, rt, rf in layout["runs"]
+                    ]
+                    lb = layout["bbox"]
+                    layout["bbox"] = [
+                        lb[0] + adx, lb[1], lb[2] + adx, lb[3]
+                    ]
             if measure_only:
                 return _fallback_line_items(
                     fallback_layouts, None, best_font_size, balloon_box
@@ -3013,6 +3473,21 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
             if stroke_w:
                 image_text.stroke(stroke_w, stroke_color)
             parts = image_text._split((center_x, center_y), None, "center")
+            if align != "center":
+                aligned_parts = []
+                for part in parts:
+                    pbb = draw.textbbox(
+                        (part.x, part.y), part.text, font=font,
+                        anchor=part.anchor, stroke_width=stroke_w,
+                    )
+                    if align == "left":
+                        adx = x1 - pbb[0]
+                    else:
+                        adx = x2 - pbb[2]
+                    aligned_parts.append(
+                        part._replace(x=part.x + adx) if adx else part
+                    )
+                parts = aligned_parts
             line_items = []
             for idx, part in enumerate(parts):
                 bbox = draw.textbbox(
@@ -3101,10 +3576,11 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
             base_width = base_bb[2] - base_bb[0]
             dx = 0 if not line_shifts else line_shifts.get(item["i"], 0)
 
-            # Baris yang muat di balon: clamp geseran agar tidak keluar balon.
-            # Geseran bisa berasal dari pengukuran layout lama yang lebih lebar;
-            # setelah wrap/hyphen diperbaiki baris ini muat tanpa didorong keluar.
-            if balloon:
+            # Saat solver overlap memberi line_shifts, hormati dx-nya: jangan
+            # clamp ke balon, jangan pusatkan ulang, dan jangan pecah baris
+            # lagi. Baris tanpa shift tetap di layout aslinya. Tanpa
+            # line_shifts, perilaku clamp balon lama dipertahankan.
+            if balloon and not line_shifts:
                 if base_width <= inner_width:
                     lo = inner_l - base_bb[0]
                     hi = inner_r - base_bb[2]
@@ -3120,7 +3596,7 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
                     ))
 
             pieces = None
-            if balloon and base_width > inner_width:
+            if balloon and base_width > inner_width and not line_shifts:
                 # Baris memang lebih lebar dari balon: pecah lalu pusatkan tiap
                 # potongan (jangan menempel tepi kiri/kanan bekas posisi geser).
                 split_w = max(

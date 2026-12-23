@@ -25,6 +25,7 @@ from keryx.core.translator import (
 from keryx.core.version import APP_VER
 from keryx.gui.advanced_settings import AdvancedSettingsDialog
 from keryx.gui.debug_filter import DebugFilterDialog
+from keryx.gui.translation_editor import TranslationEditorDialog
 from keryx.gui.dialogs import confirm, choose, place_toplevel, lock_toplevel_size
 from keryx.gui.widgets import QueueWriteDescriptor, RetroOptionMenu
 from keryx.core.services.usage_tracker import usage_tracker
@@ -604,6 +605,18 @@ class KERYXWindow(ctk.CTk, TkinterDnD.DnDWrapper):
         )
         self.rerender_btn.grid(
             row=1, column=0, columnspan=3, sticky="ew", pady=(5, 0)
+        )
+
+        self.editor_btn = ctk.CTkButton(
+            action_frame, text="Editor Terjemahan", font=FONT_BUTTON_SM,
+            text_color=COLOR_YELLOW, fg_color=COLOR_DARK_BTN,
+            hover_color=COLOR_DARK_BTN_HOVER,
+            border_width=1, border_color=COLOR_BORDER_STRONG,
+            corner_radius=RADIUS_CONTROL, height=30,
+            command=self.open_translation_editor,
+        )
+        self.editor_btn.grid(
+            row=2, column=0, columnspan=3, sticky="ew", pady=(5, 0)
         )
 
         # ==========================================
@@ -1428,6 +1441,40 @@ class KERYXWindow(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def open_debug_filter(self):
         DebugFilterDialog(self)
+
+    def open_translation_editor(self):
+        """Buka editor terjemahan per-balon untuk input aktif (tanpa API)."""
+        if getattr(self, "translating", False) or getattr(self, "scanning", False):
+            self.append_log(
+                "[!] Tunggu proses terjemahan/scan selesai sebelum membuka "
+                "Editor Terjemahan.\n"
+            )
+            return
+        input_path = self.path_entry.get().strip()
+        if not input_path:
+            self.append_log("[!] Pilih file atau folder dulu.\n")
+            return
+        if self.yolo_model is None:
+            self.append_log("[!] Tunggu model YOLO selesai dimuat.\n")
+            return
+        lower = input_path.lower()
+        if not os.path.isdir(input_path):
+            if not (
+                lower.endswith((".pdf", ".zip", ".cbz", ".rar", ".cbr"))
+                or lower.endswith(config.SUPPORTED_IMAGE_EXTENSIONS)
+            ):
+                self.append_log(
+                    "[!] Format file tidak didukung untuk Editor Terjemahan.\n"
+                )
+                return
+        try:
+            TranslationEditorDialog(self, input_path, self.yolo_model)
+            self.append_log(
+                "[Editor] Membuka Editor Terjemahan (0 API). Perubahan balon "
+                "disimpan per halaman.\n"
+            )
+        except Exception as exc:
+            self.append_log(f"[!] Gagal membuka Editor Terjemahan: {exc}\n")
 
     def load_yolo_model(self):
         try:
