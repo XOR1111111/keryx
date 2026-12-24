@@ -352,6 +352,7 @@ class TranslationEditorDialog(ctk.CTkToplevel):
         self.deiconify()
         self.lift()
         lock_toplevel_size(self, width, height, x, y)
+        self._fit_pending = True
         try:
             self.focus_force()
             self.canvas.focus_set()
@@ -1385,14 +1386,22 @@ class TranslationEditorDialog(ctk.CTkToplevel):
         page = self._current_page()
         if not page or not page.loaded or not page.pil_original:
             return
-        cw = max(1, self._canvas_w)
-        ch = max(1, self._canvas_h)
+        # A prefetch-triggered fit can run before the withdrawn toplevel and
+        # canvas are mapped.  winfo_width()/height() then still report
+        # placeholder values (often 1x1), which would clamp the zoom to the 4%
+        # minimum and clear _fit_pending, leaving the page tiny even after the
+        # real <Configure> arrives.  Keep the fit pending until the canvas is
+        # visible with a usable size.
         try:
-            cw = max(1, self.canvas.winfo_width())
-            ch = max(1, self.canvas.winfo_height())
-            self._canvas_w, self._canvas_h = cw, ch
+            if not self.winfo_ismapped() or not self.canvas.winfo_ismapped():
+                return
+            cw = int(self.canvas.winfo_width())
+            ch = int(self.canvas.winfo_height())
         except Exception:
-            pass
+            return
+        if cw <= 1 or ch <= 1:
+            return
+        self._canvas_w, self._canvas_h = cw, ch
         w = max(1, page.pil_original.width)
         h = max(1, page.pil_original.height)
         zoom = min(cw / w, ch / h) * 0.95
