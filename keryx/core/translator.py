@@ -2555,7 +2555,7 @@ def _indonesian_style_rules(style: str, src_str: str) -> tuple[str, str]:
 + en_kinship +
 "- 'boobs/breasts' -> 'payudara' or 'dada', depending on context, tone, and level of vulgarity.\n"
 "- 'dick/cock' -> 'penis' or 'kontol', depending on context, tone, and level of vulgarity.\n"
-"- 'vagina/pussy' → 'vagina' or 'pussy', depending on context, tone, and level of vulgarity,Never use 'memek or puki'.\n"
+"- 'vagina/pussy' → 'vagina' Never use 'memek or puki'.\n"
 "Use a possessive expression only when possession is actually implied by the original sentence; do not insert 'milikku' or 'milikmu' automatically.\n"
 "'cum' as an action -> use a natural Indonesian verb expressing the action, such as 'keluar' or 'muncrat', depending on context and tone.\n"
 "'cum' as a substance in dialogue -> 'sperma'. Never use 'semen'.\n"
@@ -2577,6 +2577,9 @@ def _indonesian_style_rules(style: str, src_str: str) -> tuple[str, str]:
 "'Ehehe... aku nggak bisa berhenti...', 'Nnn~ Enak bangett.. aku suka sekali analmuu~'.\n"
 "Preserve existing ♥ or ♡ exactly as they appear. Do not add another symbol to a line that already contains either one. Never add ♥ to non-romantic lines.\n"
 "Choose pronouns from the wording and context that are actually visible. Prefer aku/kamu for natural casual dialogue; use kau/aku only when the character's voice or dramatic tone supports it, and saya/Anda for genuinely formal speech.\n"
+"- Prefer natural Indonesian possessive forms using -ku, -mu, and -nya when grammatically appropriate. For example, use \"pantatmu\" instead of \"pantat kamu\", \"rumahku\" instead of \"rumah aku\", and \"namanya\" instead of \"nama dia\". Avoid unnecessarily separating possessive pronouns from nouns, but retain separate pronouns when needed for emphasis, contrast, or natural conversational rhythm.\n"
+"- Rewrite awkward or unnatural phrasing into fluent, idiomatic Indonesian rather than preserving the source's original sentence structure. Preserve the intended meaning, emotional nuance, and character voice without adding information or changing the author's intent.\n"
+"- Treat translation as meaning-based adaptation, not word-for-word conversion. Freely restructure sentences, adjust word order, and use natural Indonesian expressions when needed, while preserving the original meaning, explicitness, emotional nuance, and character voice. Never introduce details, implications, or intimacy that are not supported by the source.\n"
 "Keep dialogue concise and natural while preserving complete words and sentences. Never abbreviate, truncate, or replace words with initials or incomplete fragments.\n"
 "Preserve all meaningful content, emotion, hesitation, emphasis, and character voice. Shorten only through natural rephrasing, never by omitting meaning.\n"
         + skip_example
