@@ -2032,85 +2032,371 @@ def _composite_translations(main_image_pil, main_draw, coordinate_map, translati
     # Which unit intrudes into which?  Decided once, from the default layout,
     # using the source lettering boxes (never pushes the unit underneath).
     letter_boxes = {num: _letter_box(num) for num, _t in active}
-    pairs = []
-    for i, (num, _t) in enumerate(active):
-        if num not in block_box:
-            continue
-        for other, _o in active[i + 1:]:
-            if other not in block_box:
-                continue
-            if _intersection_area(block_box[num], block_box[other]) <= 150:
-                continue
-            if (block_box[num][0] + block_box[num][2]) <= (
-                block_box[other][0] + block_box[other][2]
-            ):
-                left, right = num, other
-            else:
-                left, right = other, num
-            lb_l, lb_r = letter_boxes[left], letter_boxes[right]
-            intrude_left = max(0, block_box[left][2] - lb_r[0])
-            intrude_right = max(0, lb_l[2] - block_box[right][0])
-            if intrude_left > intrude_right:
-                mover = left
-            elif intrude_right > intrude_left:
-                mover = right
-            else:
-                room_l = block_box[left][0]
-                room_r = img_width - block_box[right][2]
-                mover = left if room_l >= room_r else right
-            victim = right if mover == left else left
-            if mover in line_map and line_map[mover]:
-                if not _layout_for(mover).get("draw_box"):
-                    pairs.append((mover, victim))
 
-    _GAP = 0
-    line_shift = {num: {} for num, _t in active}
+    def _is_fixed(num):
+        return bool(_layout_for(num).get("draw_box"))
 
-    def _lines_now(num):
+    def _compute_pairs():
         out = []
-        for ln in line_map.get(num, []):
-            dx = line_shift[num].get(ln["i"], 0)
-            out.append((ln["i"], [
-                ln["bbox"][0] + dx, ln["bbox"][1],
-                ln["bbox"][2] + dx, ln["bbox"][3],
-            ]))
+        for i, (num, _t) in enumerate(active):
+            if num not in block_box:
+                continue
+            for other, _o in active[i + 1:]:
+                if other not in block_box:
+                    continue
+                if _intersection_area(block_box[num], block_box[other]) <= 150:
+                    continue
+                if (block_box[num][0] + block_box[num][2]) <= (
+                    block_box[other][0] + block_box[other][2]
+                ):
+                    left, right = num, other
+                else:
+                    left, right = other, num
+                lb_l, lb_r = letter_boxes[left], letter_boxes[right]
+                intrude_left = max(0, block_box[left][2] - lb_r[0])
+                intrude_right = max(0, lb_l[2] - block_box[right][0])
+                if intrude_left > intrude_right:
+                    mover = left
+                elif intrude_right > intrude_left:
+                    mover = right
+                else:
+                    room_l = block_box[left][0]
+                    room_r = img_width - block_box[right][2]
+                    mover = left if room_l >= room_r else right
+                victim = right if mover == left else left
+                # Bila unit yang dipilih sebagai penggeser ternyata manual
+                # draw_box (tidak boleh digeser), geser unit otomatis lainnya.
+                if _is_fixed(mover) and not _is_fixed(victim):
+                    mover, victim = victim, mover
+                elif not _is_fixed(mover) and not _is_fixed(victim):
+                    # Pilih penggeser yang punya ruang paling lega di sisi
+                    # dalamnya (menghindari mendorong baris keluar balon).
+                    def _inner_room(u):
+                        b = info[u]["args"].get("balloon_box")
+                        if not b:
+                            return float(img_width)
+                        ub = block_box[u]
+                        return float(ub[0] - b[0] + (b[2] - ub[2]))
+                    if _inner_room(victim) > _inner_room(mover):
+                        mover, victim = victim, mover
+                if mover in line_map and line_map[mover]:
+                    if not _is_fixed(mover):
+                        out.append((mover, victim))
         return out
 
-    _skip = set()
-    for _round in range(60):
-        worst = None
-        for pi, (mover, victim) in enumerate(pairs):
-            if pi in _skip:
-                continue
-            for li, lb in _lines_now(mover):
-                for lj, vb in _lines_now(victim):
-                    area = _intersection_area(lb, vb)
-                    if area > 30 and (worst is None or area > worst[0]):
-                        worst = (area, pi, mover, li, victim, vb, lb)
-        if worst is None:
-            break
-        _area, pi, mover, li, victim, vb, lb = worst
-        move_right = (
-            block_box[mover][0] + block_box[mover][2]
-        ) >= (
-            block_box[victim][0] + block_box[victim][2]
-        )
-        if move_right:
-            need = vb[2] + _GAP - lb[0]
-            room = img_width - lb[2]
-            d = min(max(0.0, need), max(0.0, float(room)))
-            dx = int(round(d))
+    pairs = _compute_pairs()
+
+    _REWRAP_SPILL = 6.0
+
+    def _solver_effective_line(num, ln, shifts_map):
+        """Posisi baris setelah shift solver dibatasi luberan 6px (seperti draw)."""
+        bb = ln["bbox"]
+        u_shifts = shifts_map.get(num) or {}
+        if not u_shifts:
+            return list(bb)
+        raw = int(u_shifts.get(ln["i"], 0))
+        balloon = info[num]["args"].get("balloon_box")
+        spill = _REWRAP_SPILL
+        if not balloon:
+            return [bb[0] + raw, bb[1], bb[2] + raw, bb[3]]
+        lo = int(math.ceil((float(balloon[0]) - spill) - bb[0]))
+        hi = int(math.floor((float(balloon[2]) + spill) - bb[2]))
+        if lo <= hi:
+            dx = max(lo, min(hi, raw))
         else:
-            need = lb[2] - (vb[0] - _GAP)
-            room = lb[0]
-            d = min(max(0.0, need), max(0.0, float(room)))
-            dx = -int(round(d))
-        if dx == 0:
-            _skip.add(pi)
-            continue
-        line_shift[mover][li] = line_shift[mover].get(li, 0) + dx
-        if abs(dx) < need:
-            _skip.add(pi)
+            cx = (float(balloon[0]) + float(balloon[2])) / 2.0
+            dx = int(round(cx - (bb[0] + bb[2]) / 2.0))
+        return [bb[0] + dx, bb[1], bb[2] + dx, bb[3]]
+
+    def _solve_line_shifts(effective=False):
+        _GAP = 0
+        shifts = {num: {} for num, _t in active}
+
+        def _lines_now(num):
+            out = []
+            for ln in line_map.get(num, []):
+                dx = shifts[num].get(ln["i"], 0)
+                out.append((ln["i"], [
+                    ln["bbox"][0] + dx, ln["bbox"][1],
+                    ln["bbox"][2] + dx, ln["bbox"][3],
+                ]))
+            if effective:
+                out = [
+                    (
+                        li,
+                        _solver_effective_line(
+                            num,
+                            {"i": li, "bbox": bb},
+                            shifts,
+                        ),
+                    )
+                    for li, bb in out
+                ]
+            return out
+
+        def _right_room(num, bb):
+            balloon = info[num]["args"].get("balloon_box")
+            if balloon:
+                return max(0.0, float(balloon[2]) + _REWRAP_SPILL - bb[2])
+            return max(0.0, float(img_width - bb[2]))
+
+        def _left_room(num, bb):
+            balloon = info[num]["args"].get("balloon_box")
+            if balloon:
+                return max(0.0, bb[0] - (float(balloon[0]) - _REWRAP_SPILL))
+            return max(0.0, float(bb[0]))
+
+        skip = set()
+        for _round in range(60):
+            worst = None
+            for pi, (mover, victim) in enumerate(pairs):
+                if pi in skip:
+                    continue
+                for li, lb in _lines_now(mover):
+                    for lj, vb in _lines_now(victim):
+                        area = _intersection_area(lb, vb)
+                        if area > 30 and (worst is None or area > worst[0]):
+                            worst = (
+                                area, pi, mover, li, victim, lj, vb, lb
+                            )
+            if worst is None:
+                break
+            _area, pi, mover, li, victim, lj, vb, lb = worst
+            move_right = (
+                block_box[mover][0] + block_box[mover][2]
+            ) >= (
+                block_box[victim][0] + block_box[victim][2]
+            )
+            # Selalu coba menggeser teks asli (mover) dulu; bila ruangnya
+            # tidak cukup, coba arah lawan yang punya lebih banyak ruang.
+            if move_right:
+                opts_raw = (
+                    ("right", mover, li, lb, vb),
+                    ("left", victim, lj, vb, lb),
+                )
+            else:
+                opts_raw = (
+                    ("left", mover, li, lb, vb),
+                    ("right", victim, lj, vb, lb),
+                )
+            opts = []
+            for side, num, idx, my_bb, other_bb in opts_raw:
+                if _is_fixed(num):
+                    continue
+                if side == "right":
+                    room = _right_room(num, my_bb)
+                    need = max(0.0, other_bb[2] + _GAP - my_bb[0])
+                else:
+                    room = _left_room(num, my_bb)
+                    need = max(0.0, my_bb[2] + _GAP - other_bb[0])
+                opts.append((side, num, idx, room, need))
+            if not opts:
+                skip.add(pi)
+                continue
+            chosen = None
+            for side, num, line_idx, room, need in opts:
+                if num == mover and room + 1e-6 >= need:
+                    chosen = (side, num, line_idx, room, need, True)
+                    break
+            if chosen is None:
+                chosen = None
+                for side, num, line_idx, room, need in opts:
+                    if num != mover and room + 1e-6 >= need:
+                        chosen = (side, num, line_idx, room, need, True)
+                        break
+            if chosen is None:
+                # Bila tak ada arah yang cukup, pilih arah yang memberi ruang
+                # paling besar agar sisa tabrakan minimal.
+                chosen = (
+                    max(opts, key=lambda o: o[3])[0:5] + (False,)
+                )
+            side, num, line_idx, room, need, fully = chosen
+            dx = int(round(min(need, room)))
+            if side == "left":
+                dx = -dx
+            if dx == 0:
+                skip.add(pi)
+                continue
+            shifts[num][line_idx] = shifts[num].get(line_idx, 0) + dx
+            if not fully or abs(dx) < need:
+                skip.add(pi)
+        return shifts
+
+    line_shift = _solve_line_shifts()
+
+    # Hanya baris dengan tabrakan parah yang dipecah ulang.
+    # Toleransi: tabrakan ringan (hanya menyentuh/menumpuk 1-2 huruf) dibiarkan
+    # apa adanya; rewrap baru dilakukan bila cukup parah (kira-kira 3 huruf
+    # tertutup, lebar tumpang tindih >= 20px pada font 25-45px).
+    _REWRAP_MIN_X = 20
+    _REWRAP_MIN_AREA = 120
+    rewrap_maps = {}
+    if line_shift:
+        # Pertimbangkan semua pasangan unit: solusi geser bisa memunculkan
+        # tabrakan baru dengan tetangga lain.
+        related = {}
+        for ai, (a, _ta) in enumerate(active):
+            for b, _tb in active[ai + 1:]:
+                related.setdefault(a, set()).add(b)
+                related.setdefault(b, set()).add(a)
+
+        def _overlap_status(use_shift):
+            """Total luas tabrakan parah + modus feasible per baris."""
+            tmp = {num: {} for num, _t in active}
+            total_area = 0
+            for num, _text in active:
+                for ln in line_map.get(num, []):
+                    if use_shift:
+                        bb = _solver_effective_line(num, ln, line_shift)
+                    else:
+                        bb = list(ln["bbox"])
+                    tmp[num][ln["i"]] = bb
+            for num, _text in active:
+                for victim in related.get(num, ()):
+                    for li, lb in tmp[num].items():
+                        for vln in line_map.get(victim, []):
+                            vb = tmp[victim].get(vln["i"])
+                            if vb is None:
+                                continue
+                            y_ov = min(lb[3], vb[3]) - max(lb[1], vb[1])
+                            x_ov = min(lb[2], vb[2]) - max(lb[0], vb[0])
+                            if y_ov <= 0 or x_ov <= 0:
+                                continue
+                            if x_ov < _REWRAP_MIN_X or y_ov * x_ov <= _REWRAP_MIN_AREA:
+                                continue
+                            total_area += y_ov * x_ov
+            return total_area, tmp
+
+        total_before, tmp_before = _overlap_status(use_shift=False)
+        if total_before <= 0:
+            # Tabrakan parah baru muncul setelah shift solver; itu efek samping
+            # geseran yang dihormati. Untuk sementara biarkan shift (cap 6px),
+            # jangan rewrap seluruh unit.
+            total_after = None
+        else:
+            total_after, tmp_after = _overlap_status(use_shift=True)
+        if total_before > 0 and total_after is not None:
+            # Kumpulkan baris yang tabrakannya parah sebelum shift dan masih
+            # ada setelah shift; hanya baris ini yang kandidat rewrap.
+            def _severe_pairs(tmp):
+                out = {}
+                for num, _text in active:
+                    for victim in related.get(num, ()):
+                        for li, lb in tmp[num].items():
+                            for vln in line_map.get(victim, []):
+                                vb = tmp[victim].get(vln["i"])
+                                if vb is None:
+                                    continue
+                                y_ov = min(lb[3], vb[3]) - max(lb[1], vb[1])
+                                x_ov = min(lb[2], vb[2]) - max(lb[0], vb[0])
+                                if (
+                                    y_ov <= 0 or x_ov <= 0
+                                    or x_ov < _REWRAP_MIN_X
+                                    or y_ov * x_ov <= _REWRAP_MIN_AREA
+                                ):
+                                    continue
+                                key = (num, li)
+                                old = out.get(key)
+                                area = y_ov * x_ov
+                                if old is None or area > old[0]:
+                                    out[key] = (area, victim)
+                return out
+            before_pairs = _severe_pairs(tmp_before)
+            after_pairs = _severe_pairs(tmp_after)
+            for (num, li), (_area, victim) in after_pairs.items():
+                if (num, li) not in before_pairs:
+                    continue
+                args = info[num]["args"]
+                balloon = args.get("balloon_box")
+                if not balloon:
+                    continue
+                bx1, by1, bx2, by2 = [int(v) for v in balloon]
+                w_bb = bx2 - bx1
+                move_right = (
+                    block_box[num][0] + block_box[num][2]
+                ) >= (
+                    block_box[victim][0] + block_box[victim][2]
+                )
+                slot = None
+                for vln in line_map.get(victim, []):
+                    vb = tmp_after[victim].get(vln["i"])
+                    if vb is None:
+                        continue
+                    y_ov = min(tmp_after[num][li][3], vb[3]) - max(tmp_after[num][li][1], vb[1])
+                    x_ov = min(tmp_after[num][li][2], vb[2]) - max(tmp_after[num][li][0], vb[0])
+                    if y_ov <= 0 or x_ov <= 0:
+                        continue
+                    s = ((bx2 + _REWRAP_SPILL) - vb[2]) if move_right else (vb[0] - (bx1 - _REWRAP_SPILL))
+                    if slot is None or s < slot:
+                        slot = s
+                if slot is None or slot < 8:
+                    slot = max(16.0, w_bb * 0.72)
+                # Jangan rewrap bila slot target tidak jauh lebih sempit dari
+                # baris sekarang: split tidak akan membantu dan hanya membuat
+                # pemenggalan jelek.
+                cur_w = tmp_after[num][li][2] - tmp_after[num][li][0]
+                if slot >= cur_w - 18:
+                    continue
+                target = max(8.0, slot - 6.0)
+                rewrap_maps.setdefault(num, {})[li] = target
+
+    if rewrap_maps:
+        for num, map_lines in rewrap_maps.items():
+            text = text_of.get(num, "")
+            x1, y1, x2, y2, _widened = placement_boxes[num]
+            old_args = info[num]["args"]
+            old_lines = line_map.get(num, [])
+            old_box = block_box.get(num)
+            args = dict(old_args)
+            args["rewrap_lines"] = map_lines
+            info[num]["args"] = args
+            lines = tulis_teks_di_balon(
+                scratch_draw, text, x1, y1, x2, y2,
+                measure_only=True, return_lines=True, quiet=False,
+                **args,
+            ) or []
+            # Tolak rewrap yang membuat blok vertikal keluar balon; lebih
+            # baik biarkan solver/cap menangani daripada baris menumpuk
+            # melewati tepi atas/bawah balon. Toleransi 3px untuk error
+            # pembulatan posisi baris.
+            balloon = old_args.get("balloon_box")
+            if lines and balloon and old_box:
+                by1, by2 = int(balloon[1]), int(balloon[3])
+                ny1 = min(ln["bbox"][1] for ln in lines)
+                ny2 = max(ln["bbox"][3] for ln in lines)
+                oy1, oy2 = int(old_box[1]), int(old_box[3])
+                over = max(0, ny2 - by2) + max(0, by1 - ny1)
+                base_over = max(0, oy2 - by2) + max(0, by1 - oy1)
+                if over > 3 and over > base_over + 1:
+                    print(
+                        f"  [Rewrap] unit {num} ditolak: tinggi blok "
+                        f"{ny1}..{ny2} keluar balon {by1}..{by2}."
+                    )
+                    info[num]["args"] = old_args
+                    continue
+            line_map[num] = lines
+            if lines:
+                block_box[num] = [
+                    min(ln["bbox"][0] for ln in lines),
+                    min(ln["bbox"][1] for ln in lines),
+                    max(ln["bbox"][2] for ln in lines),
+                    max(ln["bbox"][3] for ln in lines),
+                ]
+            else:
+                block_box[num] = old_box
+            print(
+                f"  [Rewrap] unit {num}: baris "
+                + ", ".join(
+                    f"{i + 1}->{w:.0f}px" for i, w in sorted(map_lines.items())
+                )
+                + "."
+            )
+        accepted = any(
+            info[num]["args"].get("rewrap_lines") for num in rewrap_maps
+        )
+        if accepted:
+            pairs = _compute_pairs()
+            line_shift = _solve_line_shifts(effective=True)
 
     for num, text in active:
         x1, y1, x2, y2, _widened = placement_boxes[num]
@@ -2272,7 +2558,7 @@ def _indonesian_style_rules(style: str, src_str: str) -> tuple[str, str]:
 "- 'vagina/pussy' → 'vagina' or 'pussy', depending on context, tone, and level of vulgarity,Never use 'memek or puki'.\n"
 "Use a possessive expression only when possession is actually implied by the original sentence; do not insert 'milikku' or 'milikmu' automatically.\n"
 "'cum' as an action -> use a natural Indonesian verb expressing the action, such as 'keluar' or 'muncrat', depending on context and tone.\n"
-"'cum' as a substance in dialogue -> 'air mani'. Use 'sperma' only in medical or clinical contexts. Never use 'semen'.\n"
+"'cum' as a substance in dialogue -> 'sperma'. Never use 'semen'.\n"
 "DO NOT translate common adult/sexual act terms such as 'blowjob', 'handjob', 'paizuri', 'titjob', 'cumshot', "
 "'creampie', 'deepthroat', 'footjob', 'rimjob', 'anal', 'threesome', etc.—keep their original spelling as written in the source. "
 "Do not use euphemisms or formal sexual terminology when the source uses direct or vulgar language.\n"
@@ -2285,6 +2571,10 @@ def _indonesian_style_rules(style: str, src_str: str) -> tuple[str, str]:
 "NEVER ADD!! symbols to ordinary dialogue, moans, narration, questions, or sound effects.\n"
 "Allowed symbols: ♥ (deep pleasure/affection), 💦 (climax only), 💢 (genuine anger), ✨ (sparkle).\n"
 "Choose symbols based on the actual emotion conveyed, not examples.\n"
+"- Pick the symbol from the emotion you actually rendered, not from these examples: "
+"'Hmph~ aku suka banget... ♥', 'H-heh... jangan dilihat terus ah~', "
+"'Mmm~ pelan-pelan aja... enak banget... 💦', 'Ah... ahh~ disanaa keluarkan di rahimkuu...!',"
+"'Ehehe... aku nggak bisa berhenti...', 'Nnn~ Enak bangett.. aku suka sekali analmuu~'.\n"
 "Preserve existing ♥ or ♡ exactly as they appear. Do not add another symbol to a line that already contains either one. Never add ♥ to non-romantic lines.\n"
 "Choose pronouns from the wording and context that are actually visible. Prefer aku/kamu for natural casual dialogue; use kau/aku only when the character's voice or dramatic tone supports it, and saya/Anda for genuinely formal speech.\n"
 "Keep dialogue concise and natural while preserving complete words and sentences. Never abbreviate, truncate, or replace words with initials or incomplete fragments.\n"

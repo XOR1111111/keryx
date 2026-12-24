@@ -9,6 +9,7 @@ import base64
 import ctypes
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -32,6 +33,14 @@ from keryx.core.services.font_service import (
     get_symbol_fonts,
     has_non_latin,
 )
+
+
+# ==========================================
+# ✦ OVERLAP SHIFT SPILL LIMIT ✦
+# ==========================================
+
+# Luberan maksimum baris yang digeser solver overlap, tanpa mengubah font.
+_MAX_SPILL_OVERLAP = 6.0
 
 
 # ==========================================
@@ -2985,23 +2994,42 @@ def _draw_fallback_with_shifts(draw, layouts, line_shifts, primary_font,
         dx = 0 if not line_shifts else int(line_shifts.get(layout["i"], 0))
 
         # Saat solver overlap memberi line_shifts, hormati dx-nya: jangan
-        # clamp ke balon, jangan pusatkan ulang, dan jangan pecah baris lagi.
-        # Baris tanpa shift tetap di layout aslinya. Tanpa line_shifts,
-        # perilaku clamp balon lama dipertahankan.
-        if balloon and not line_shifts:
-            if base_width <= inner_width:
-                lo = inner_l - base_bb[0]
-                hi = inner_r - base_bb[2]
-                if lo <= hi and not (lo <= dx <= hi):
-                    # Geseran yang membuat baris keluar balon diabaikan; baris
-                    # kembali ke posisi tengah layout-nya (bukan menempel tepi).
-                    dx = 0 if lo <= 0 <= hi else max(lo, min(hi, dx))
+        # pusatkan ulang dan jangan pecah baris lagi. Baris tanpa shift tetap
+        # di layout aslinya. Tanpa line_shifts, perilaku clamp balon lama
+        # dipertahankan.
+        if balloon:
+            if not line_shifts:
+                if base_width <= inner_width:
+                    lo = inner_l - base_bb[0]
+                    hi = inner_r - base_bb[2]
+                    if lo <= hi and not (lo <= dx <= hi):
+                        # Geseran yang membuat baris keluar balon diabaikan;
+                        # baris kembali ke posisi tengah layout-nya.
+                        dx = 0 if lo <= 0 <= hi else max(lo, min(hi, dx))
+                else:
+                    # Baris sudah lebih lebar dari balon: pusatkan di balon.
+                    dx = int(round(
+                        block_center_x - (base_bb[0] + base_bb[2]) / 2.0
+                    ))
             else:
-                # Baris sudah lebih lebar dari balon: jangan tambah geseran
-                # yang membuatnya makin keluar; pusatkan di balon.
-                dx = int(round(
-                    block_center_x - (base_bb[0] + base_bb[2]) / 2.0
+                # Clamp tidak membatalkan shift: geseran solver tetap dipakai,
+                # hanya dibatasi agar luberan <= _MAX_SPILL_OVERLAP.
+                # Font tidak diubah.
+                spill = _MAX_SPILL_OVERLAP
+                lo = int(math.ceil(
+                    (balloon[0] - spill) - base_bb[0]
                 ))
+                hi = int(math.floor(
+                    (balloon[2] + spill) - base_bb[2]
+                ))
+                if lo <= hi:
+                    dx = max(lo, min(hi, int(dx)))
+                else:
+                    # Baris sendiri lebih lebar dari balon + toleransi:
+                    # pilih posisi yang meminimalkan luberan (tengah balon).
+                    dx = int(round(
+                        block_center_x - (base_bb[0] + base_bb[2]) / 2.0
+                    ))
 
         pieces = None
         if balloon and base_width > inner_width and not line_shifts:
@@ -3120,7 +3148,8 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
                         strict_min_font=False, free_text=False, max_line_width=None,
                         balloon_box=None, quiet=False,
                         measure_only=False, return_lines=False, line_shifts=None,
-                        forced_font_size=None, text_align="center"):
+                        forced_font_size=None, text_align="center",
+                        rewrap_lines=None):
     text = str(text).strip()
     align = str(text_align or "center").strip().lower()
     if align not in ("left", "center", "right"):
@@ -3420,6 +3449,92 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
                 "font minimal dipertahankan, luberan diterima."
             )
 
+    # Pecah baris tertentu menjadi beberapa potong tanpa mengubah font.
+    # Dilakukan sebelum line_items dibuat agar solver overlap melihat
+    # potongan yang sama dengan yang akhirnya digambar.
+    if rewrap_lines:
+        _rw_stroke = _outline_width(best_font_size, free_text) if outline else 0
+        _rw_lines = str(best_wrap).split("\n")
+        _rw_changed = False
+        for _raw_idx, _raw_w in sorted(
+            ((int(k), float(v)) for k, v in dict(rewrap_lines).items()),
+            key=lambda kv: -kv[0],
+        ):
+            if _raw_idx < 0 or _raw_idx >= len(_rw_lines):
+                continue
+            _line = _rw_lines[_raw_idx]
+            _target = max(8.0, _raw_w)
+            if _teks_muat(draw, _line, font, _target):
+                continue
+
+            def _force_split(_word):
+                # Utamakan pemenggalan di batas sufiks umum agar hasil lebih
+                # terbaca (mis. PADA/MU!, TINGGAL/KAN, SENDIRI/AN).
+                # Dipakai hanya bila kedua potongan muat dalam lebar target.
+                _m = re.match(
+                    r"^([^\W\d_]+)([^\w\s]*)$", str(_word), re.UNICODE
+                )
+                if _m:
+                    _base, _tail = _m.group(1), _m.group(2)
+                    if _base.upper() == "MENUNGGU":
+                        return [_word]
+                    for _suf in ("KAN", "NYA", "LAH", "KU", "MU", "AN"):
+                        if (
+                            len(_base) > len(_suf) + 3
+                            and _base.upper().endswith(_suf)
+                        ):
+                            _prefix = _base[:-len(_suf)]
+                            _suffix = _base[-len(_suf):] + _tail
+                            if (
+                                _teks_muat(draw, _prefix, font, _target)
+                                and _teks_muat(draw, _suffix, font, _target)
+                            ):
+                                return [_prefix, _suffix]
+                if "-" not in str(_word):
+                    return [_word]
+                _pieces = potong_kata_panjang(
+                    draw, _word, font, _target, allow_hyphen=True
+                )
+                return _pieces
+
+            _tokens = _line.split()
+            if len(_tokens) <= 1:
+                _pieces = _force_split(_line)
+            else:
+                _pieces = []
+                _cur = ""
+                for _tok in _tokens:
+                    _cand = (_cur + " " + _tok).strip()
+                    if _teks_muat(draw, _cand, font, _target):
+                        _cur = _cand
+                        continue
+                    if _cur:
+                        _pieces.append(_cur)
+                        _cur = ""
+                    if _teks_muat(draw, _tok, font, _target):
+                        _cur = _tok
+                    else:
+                        _tok_pieces = _force_split(_tok)
+                        _pieces.extend(_tok_pieces[:-1])
+                        _cur = _tok_pieces[-1]
+                if _cur:
+                    _pieces.append(_cur)
+            if len(_pieces) > 1:
+                if not quiet:
+                    print(
+                        f"  [Rewrap] baris {_raw_idx + 1} {_line!r} -> "
+                        f"{_pieces!r} (lebar target {_target:.0f}px)."
+                    )
+                _rw_lines[_raw_idx:_raw_idx + 1] = _pieces
+                _rw_changed = True
+        if _rw_changed:
+            best_wrap = "\n".join(_rw_lines)
+            _rw_bbox = hitung_bbox_multiline(
+                draw, best_wrap, font, best_spacing, _rw_stroke
+            )
+            text_width = _rw_bbox[2] - _rw_bbox[0]
+            text_height = _rw_bbox[3] - _rw_bbox[1]
+
     center_x = x1 + (box_width - text_width) / 2
     center_y = y1 + (box_height - text_height) / 2
 
@@ -3577,23 +3692,41 @@ def tulis_teks_di_balon(draw, text, x1, y1, x2, y2, target_language=None,
             dx = 0 if not line_shifts else line_shifts.get(item["i"], 0)
 
             # Saat solver overlap memberi line_shifts, hormati dx-nya: jangan
-            # clamp ke balon, jangan pusatkan ulang, dan jangan pecah baris
-            # lagi. Baris tanpa shift tetap di layout aslinya. Tanpa
-            # line_shifts, perilaku clamp balon lama dipertahankan.
-            if balloon and not line_shifts:
-                if base_width <= inner_width:
-                    lo = inner_l - base_bb[0]
-                    hi = inner_r - base_bb[2]
-                    if lo <= hi and not (lo <= dx <= hi):
-                        # Geseran yang mendorong baris keluar balon diabaikan
-                        # agar baris tetap sejajar tengah dengan baris lain.
-                        dx = 0 if lo <= 0 <= hi else max(lo, min(hi, dx))
+            # pusatkan ulang dan jangan pecah baris lagi. Baris tanpa shift
+            # tetap di layout aslinya. Tanpa line_shifts, perilaku clamp balon
+            # lama dipertahankan.
+            if balloon:
+                if not line_shifts:
+                    if base_width <= inner_width:
+                        lo = inner_l - base_bb[0]
+                        hi = inner_r - base_bb[2]
+                        if lo <= hi and not (lo <= dx <= hi):
+                            # Geseran yang mendorong baris keluar balon
+                            # diabaikan agar baris tetap sejajar tengah.
+                            dx = 0 if lo <= 0 <= hi else max(lo, min(hi, dx))
+                    else:
+                        # Baris sudah lebih lebar dari balon: pusatkan.
+                        dx = int(round(
+                            block_cx - (base_bb[0] + base_bb[2]) / 2.0
+                        ))
                 else:
-                    # Baris sudah lebih lebar dari balon: jangan tambah
-                    # geseran yang membuatnya makin keluar; pusatkan.
-                    dx = int(round(
-                        block_cx - (base_bb[0] + base_bb[2]) / 2.0
+                    # Clamp tidak membatalkan shift: geseran solver tetap
+                    # dipakai, hanya dibatasi agar luberan <= max spill.
+                    spill = _MAX_SPILL_OVERLAP
+                    lo = int(math.ceil(
+                        (balloon[0] - spill) - base_bb[0]
                     ))
+                    hi = int(math.floor(
+                        (balloon[2] + spill) - base_bb[2]
+                    ))
+                    if lo <= hi:
+                        dx = max(lo, min(hi, int(dx)))
+                    else:
+                        # Baris lebih lebar dari balon + toleransi: posisikan
+                        # di tengah agar luberan kiri/kanan seimbang.
+                        dx = int(round(
+                            block_cx - (base_bb[0] + base_bb[2]) / 2.0
+                        ))
 
             pieces = None
             if balloon and base_width > inner_width and not line_shifts:
