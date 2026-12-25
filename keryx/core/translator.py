@@ -2553,7 +2553,7 @@ def _indonesian_style_rules(style: str, src_str: str) -> tuple[str, str]:
 "- Keep -san, -kun, -chan, -sama, sensei, senpai as-is when attached to a name.\n"
 "- okaa-san -> 'Ibu' ; otou-san -> 'Ayah'.\n"
 + en_kinship +
-"- 'boobs/breasts' -> 'payudara' or 'dada', depending on context, tone, and level of vulgarity.\n"
+"- 'boobs/breasts/tits' -> 'payudara' or 'dada', depending on context, tone, and level of vulgarity.\n"
 "- 'dick/cock' -> 'penis' or 'kontol', depending on context, tone, and level of vulgarity.\n"
 "- 'vagina/pussy' → 'vagina' Never use 'memek or puki'.\n"
 "Use a possessive expression only when possession is actually implied by the original sentence; do not insert 'milikku' or 'milikmu' automatically.\n"
